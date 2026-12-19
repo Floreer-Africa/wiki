@@ -27,6 +27,7 @@ from wiki.frappe_wiki.doctype.wiki_document.wiki_document import (
 	clear_wiki_tree_cache,
 	download_pdf,
 	get_landing_redirect_for_route,
+	get_page_html,
 	get_public_wiki_tree,
 	get_rendered_content,
 	process_navbar_items,
@@ -121,6 +122,21 @@ class TestGetWebContext(WikiDocumentTestBase):
 	Unit tests for the get_web_context method of WikiDocument.
 	Tests navigation (prev/next doc) edge cases and wiki spaces switcher.
 	"""
+
+	def test_folder_name_is_the_nearest_folder_below_the_space_root(self):
+		root_group = create_test_wiki_document(self, "Trail Root", is_group=True)
+		guides = create_test_wiki_document(self, "Guides", parent=root_group.name, is_group=True)
+		setup = create_test_wiki_document(self, "Setup", parent=guides.name, is_group=True)
+		nested_page = create_test_wiki_document(self, "Install", parent=setup.name)
+		top_page = create_test_wiki_document(self, "Overview", parent=root_group.name)
+		create_test_wiki_space(self, "Trail Space", "trail-space", root_group.name)
+
+		nested_page.reload()
+		top_page.reload()
+
+		self.assertEqual(nested_page.get_web_context()["folder_name"], "Setup")
+		self.assertEqual(nested_page.get_navigation_data()["folder_name"], "Setup")
+		self.assertIsNone(top_page.get_web_context()["folder_name"])
 
 	def test_first_document_has_no_prev_doc(self):
 		"""Test that the first document in the tree has no previous document."""
@@ -354,10 +370,10 @@ class TestGetWebContext(WikiDocumentTestBase):
 
 		self.assertIn('<div data-type="video-block"', context["rendered_content"])
 		self.assertIn(
-			'<video src="/files/demo-video.mp4" controls preload="metadata">',
+			'<video src="/files/demo-video.mp4" controls="" preload="metadata">',
 			context["rendered_content"],
 		)
-		self.assertIn('<source src="/files/demo-video.mp4" />', context["rendered_content"])
+		self.assertIn('<source src="/files/demo-video.mp4">', context["rendered_content"])
 		self.assertNotIn('<img src="/files/demo-video.mp4"', context["rendered_content"])
 
 	def test_wiki_spaces_for_switcher_ordered_by_switcher_order_then_name(self):
@@ -474,7 +490,7 @@ class TestEditLink(WikiDocumentTestBase):
 		space = create_test_wiki_space(self, "Edit Link Space", "edit-link-space", root_group.name)
 
 		doc.reload()
-		self.assertEqual(doc.get_edit_link(), f"/{APP_ROUTE}/spaces/{space.name}/page/{doc.name}")
+		self.assertEqual(doc.get_edit_link(), f"/{APP_ROUTE}/spaces/{space.name}/page/{doc.name}?edit=1")
 
 	def test_synced_space_links_to_github_editor(self):
 		root_group = create_test_wiki_document(self, "Synced Edit Root", is_group=True)
@@ -571,7 +587,7 @@ class TestGetWebContextMetaTags(WikiDocumentTestBase):
 			context = doc.get_web_context()
 		metatags = context["metatags"]
 
-		self.assertEqual(metatags["title"], "Fallback Meta Doc")
+		self.assertEqual(metatags["title"], "Fallback Meta Doc | Fallback Meta Space")
 		self.assertNotIn("description", metatags)
 		self.assertNotIn("image", metatags)
 		self.assertNotIn("og:image", metatags)
@@ -579,6 +595,31 @@ class TestGetWebContextMetaTags(WikiDocumentTestBase):
 		self.assertEqual(metatags["og:site_name"], "Fallback Meta Space")
 
 		self.assertEqual(context["canonical_url"], frappe.utils.get_url("/" + doc.route))
+
+	def test_title_suffix_from_space_when_meta_title_unset(self):
+		"""A space's meta_title_suffix, else its name, is added to pages without a meta title, once."""
+		root_group = create_test_wiki_document(self, "Root Suffix Group", is_group=True)
+		plain = create_test_wiki_document(self, "Workflow", parent=root_group.name, slug="workflow")
+		named = create_test_wiki_document(
+			self, "Intro to ERPNext Documentation", parent=root_group.name, slug="intro"
+		)
+		custom = create_test_wiki_document(self, "Settings", parent=root_group.name, slug="settings")
+		space = create_test_wiki_space(self, "Suffix Space", "suffix-space", root_group.name)
+		custom.meta_title = "Custom Meta Title"
+		custom.save()
+
+		def title_of(doc):
+			doc.reload()
+			return doc.get_web_context()["metatags"]["title"]
+
+		self.assertEqual(title_of(plain), "Workflow | Suffix Space")
+
+		space.meta_title_suffix = "ERPNext Documentation"
+		space.save()
+
+		self.assertEqual(title_of(plain), "Workflow | ERPNext Documentation")
+		self.assertEqual(title_of(named), "Intro to ERPNext Documentation")
+		self.assertEqual(title_of(custom), "Custom Meta Title")
 
 
 class TestRenderedPageMetaTags(WikiDocumentTestBase):
@@ -610,7 +651,7 @@ class TestRenderedPageMetaTags(WikiDocumentTestBase):
 		doc.meta_image = "/files/rendered-preview.png"
 		doc.save()
 		doc.reload()
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(
 			self.TEST_CLIENT,
@@ -636,7 +677,7 @@ class TestRenderedPageMetaTags(WikiDocumentTestBase):
 			parent=space.root_group,
 			slug=self._unique("meta-render-fallback-doc"),
 		)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		with patch("wiki.api.og_image.get_preview_from_html", return_value=FAKE_JPEG):
 			response = _make_request(
@@ -711,7 +752,7 @@ class TestRenderedPageTranslations(WikiDocumentTestBase):
 		return doc
 
 	def _render(self, doc):
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		response = _make_request(
 			self.TEST_CLIENT,
 			"get",
@@ -760,6 +801,35 @@ class TestRenderedPageTranslations(WikiDocumentTestBase):
 		self.assertNotIn("<b>Ici</b>", html)
 
 
+class TestRenderedPageDirection(WikiDocumentTestBase):
+	"""GH-848: the reader declares the request language and its direction."""
+
+	TEST_CLIENT = get_test_client()
+
+	def setUp(self):
+		super().setUp()
+		route = f"dir-{frappe.generate_hash(length=6)}"
+		space = create_test_wiki_space(self, "Direction Space", route, None, roles=[("Guest", "Read")])
+		self.page = create_test_wiki_document(self, "Page", parent=space.root_group, slug=f"page-{route}")
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+	def _html_tag(self, accept_language):
+		response = _make_request(
+			self.TEST_CLIENT,
+			"get",
+			f"/{self.page.route}",
+			headers={"Accept": "text/html", "Accept-Language": accept_language},
+		)
+		self.assertEqual(response.status_code, 200)
+		return re.search(r"<html[^>]*>", response.get_data(as_text=True)).group(0)
+
+	def test_rtl_language_renders_right_to_left(self):
+		self.assertIn('lang="ar" dir="rtl"', self._html_tag("ar"))
+
+	def test_ltr_language_renders_left_to_right(self):
+		self.assertIn('lang="en" dir="ltr"', self._html_tag("en"))
+
+
 class TestDisableIndexing(WikiDocumentTestBase):
 	"""GH-806: a page can opt out of search engines."""
 
@@ -777,7 +847,7 @@ class TestDisableIndexing(WikiDocumentTestBase):
 		self.child = create_test_wiki_document(
 			self, "Child Page", parent=self.group.name, slug=f"child-{route}"
 		)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 	def _html(self, doc):
 		response = _make_request(self.TEST_CLIENT, "get", f"/{doc.route}", headers={"Accept": "text/html"})
@@ -788,7 +858,7 @@ class TestDisableIndexing(WikiDocumentTestBase):
 		doc.reload()
 		doc.disable_indexing = 1
 		doc.save()
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 	def _sitemap_routes(self):
 		return _sitemap_routes(_make_request(self.TEST_CLIENT, "get", "/sitemap.xml").get_data(as_text=True))
@@ -916,6 +986,55 @@ class TestUpdateMeta(WikiDocumentTestBase):
 			frappe.get_doc("Wiki Document", self.page.name).update_meta(meta_title="Nope")
 
 
+class TestGetPageHtml(WikiDocumentTestBase):
+	def test_returns_rendered_html_and_outline(self):
+		space = create_test_wiki_space(
+			self, "Page Html Space", f"page-html-{frappe.generate_hash(length=6)}", None
+		)
+		target = create_test_wiki_document(self, "Html Target", parent=space.root_group, slug="html-target")
+		doc = create_test_wiki_document(
+			self,
+			"Html Page",
+			parent=space.root_group,
+			content=f"## Setup\n\nSee [the target](wiki:{target.doc_key}).",
+		)
+		target.reload()
+
+		page = get_page_html(doc.name)
+
+		self.assertIn('<h2 id="setup"', page["html"])
+		self.assertIn(f'href="/{target.route}"', page["html"])
+		self.assertEqual(page["toc"], [{"id": "setup", "text": "Setup", "level": 2}])
+		self.assertEqual(page["modified_by"], "Administrator")
+
+	def test_unpublished_page_is_readable(self):
+		space = create_test_wiki_space(
+			self, "Draft Html Space", f"draft-html-{frappe.generate_hash(length=6)}", None
+		)
+		doc = create_test_wiki_document(
+			self, "Hidden Page", parent=space.root_group, is_published=False, content="Not live yet"
+		)
+
+		self.assertIn("Not live yet", get_page_html(doc.name)["html"])
+
+	def test_outsider_is_refused(self):
+		make_wiki_user("_Test Page Html Other")
+		outsider = make_wiki_user("_Test Page Html Outsider")
+		space = create_test_wiki_space(
+			self,
+			"Closed Html Space",
+			f"closed-html-{frappe.generate_hash(length=6)}",
+			None,
+			roles=[("_Test Page Html Other", "Read")],
+		)
+		doc = create_test_wiki_document(self, "Closed Page", parent=space.root_group)
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		frappe.set_user(outsider)
+		with self.assertRaises(frappe.PermissionError):
+			get_page_html(doc.name)
+
+
 class TestGetWebContextBreadcrumbs(WikiDocumentTestBase):
 	"""
 	Unit tests for the BreadcrumbList JSON-LD emission in get_web_context().
@@ -1014,7 +1133,7 @@ class TestRenderedPageBreadcrumbs(WikiDocumentTestBase):
 			parent=group.name,
 			slug=self._unique("breadcrumb-render-doc"),
 		)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(
 			self.TEST_CLIENT,
@@ -2022,6 +2141,7 @@ class TestGetPageData(WikiDocumentTestBase):
 				"prev_doc",
 				"next_doc",
 				"edit_link",
+				"folder_name",
 				"last_updated",
 				"last_updated_on",
 				"disable_indexing",
@@ -2206,6 +2326,28 @@ class TestWikiDocumentPdfDownload(WikiDocumentTestBase):
 
 		self.assertIn("<h2", page.rendered_content_for_pdf)
 
+	def test_print_format_numbers_pages_without_a_trailing_page_break(self):
+		from bs4 import BeautifulSoup
+		from frappe.utils.pdf import get_print_format_styles
+
+		root_group = create_test_wiki_document(self, "Root PDF Layout", is_group=True)
+		page = create_test_wiki_document(
+			self, "Paged Page", parent=root_group.name, content="Body", slug="paged-page"
+		)
+		create_test_wiki_space(self, "PDF Layout Space", "pdf-layout-space", root_group.name)
+
+		html = frappe.get_print(
+			"Wiki Document", page.name, print_format="Standard Wiki Document", no_letterhead=1
+		)
+		soup = BeautifulSoup(html, "html.parser")
+
+		# wkhtmltopdf turns a page break after the last element into a blank last page.
+		self.assertIsNone(soup.find(class_="page-break"))
+		self.assertIsNotNone(soup.select_one("#footer-html .page"))
+		self.assertIsNotNone(soup.select_one("#footer-html .topage"))
+		# wkhtmltopdf drops the top margin when a footer comes without a bottom margin.
+		self.assertIn("margin-bottom", [style.name for style in get_print_format_styles(soup)])
+
 	def test_download_pdf_blocked_when_space_turns_it_off(self):
 		root_group = create_test_wiki_document(self, "Root PDF Off", is_group=True)
 		page = create_test_wiki_document(self, "No Download Page", parent=root_group.name)
@@ -2233,7 +2375,7 @@ class TestRenderedPageActions(WikiDocumentTestBase):
 		)
 		space.db_set(space_values)
 		doc = create_test_wiki_document(self, "Page Actions Doc", parent=space.root_group)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		response = _make_request(self.TEST_CLIENT, "get", f"/{doc.route}", headers={"Accept": "text/html"})
 		self.assertEqual(response.status_code, 200)
 		return response.get_data(as_text=True)
@@ -2245,14 +2387,6 @@ class TestRenderedPageActions(WikiDocumentTestBase):
 	def test_download_action_hidden_when_space_turns_it_off(self):
 		html = self._render_public_page("pdf-off", allow_pdf_download=0)
 		self.assertNotIn("downloadPage().finally", html)
-
-	def test_menu_toggle_hidden_when_menu_has_no_items(self):
-		html = frappe.render_template(
-			'{% from "templates/wiki/macros/buttons.html" import page_actions_dropdown, dropdown_end %}'
-			"{{ page_actions_dropdown(show_edit=False, show_menu=False) }}{{ dropdown_end() }}",
-			{},
-		)
-		self.assertNotIn("More page actions", html)
 
 
 def _site_sitemap_module() -> str:
@@ -2375,7 +2509,7 @@ class TestMarkdownContentNegotiation(WikiDocumentTestBase):
 			content=markdown_content,
 		)
 		create_test_wiki_space(self, "MD Test Space", route, root_group.name, roles=[("Guest", "Read")])
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(
 			self.TEST_CLIENT,
@@ -2405,7 +2539,7 @@ class TestMarkdownContentNegotiation(WikiDocumentTestBase):
 			content="# Some content",
 		)
 		create_test_wiki_space(self, "HTML Test Space", route, root_group.name, roles=[("Guest", "Read")])
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(
 			self.TEST_CLIENT,
@@ -2432,7 +2566,7 @@ class TestMarkdownContentNegotiation(WikiDocumentTestBase):
 
 		# Unpublish after creation since validation prevents inserting unpublished pages
 		frappe.db.set_value("Wiki Document", page.name, "is_published", 0)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(
 			self.TEST_CLIENT,
@@ -2455,7 +2589,7 @@ class TestMarkdownContentNegotiation(WikiDocumentTestBase):
 			content="# Unicode: éèê",
 		)
 		create_test_wiki_space(self, "Charset Space", route, root_group.name, roles=[("Guest", "Read")])
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(
 			self.TEST_CLIENT,
@@ -2496,7 +2630,7 @@ class TestCrawlerEndpoints(WikiDocumentTestBase):
 		)
 		if not published:
 			frappe.db.set_value("Wiki Document", page.name, "is_published", 0)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return space, page
 
 	def test_md_route_returns_markdown_with_frontmatter(self):
@@ -2567,7 +2701,7 @@ class TestCrawlerEndpoints(WikiDocumentTestBase):
 		create_test_wiki_space(
 			self, "MD Slug Space", self._unique("crawl"), root_group.name, roles=[("Guest", "Read")]
 		)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(self.TEST_CLIENT, "get", f"/{page.route}")
 
@@ -2642,7 +2776,7 @@ class TestSpaceLlmsTxt(WikiDocumentTestBase):
 
 		frappe.db.set_value("Wiki Document", draft.name, "is_published", 0)
 		clear_wiki_tree_cache(space.name)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		return frappe._dict(
 			space=space,
@@ -2708,7 +2842,7 @@ class TestSpaceLlmsTxt(WikiDocumentTestBase):
 		)
 		hostile.meta_description = "First line\n- [Injected](https://evil.example/inject.md)"
 		hostile.save()
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		body = _make_request(self.TEST_CLIENT, "get", f"/{tree.space.route}/llms.txt").get_data(as_text=True)
 
@@ -2748,7 +2882,7 @@ class TestSpaceLlmsTxt(WikiDocumentTestBase):
 			self, "Orphan Space", self._unique("orphan"), None, roles=[("Guest", "Read")]
 		)
 		frappe.db.set_value("Wiki Space", orphan.name, "root_group", self._unique("gone"))
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		response = _make_request(self.TEST_CLIENT, "get", "/llms.txt")
 
@@ -2768,7 +2902,7 @@ class TestSpaceLlmsTxt(WikiDocumentTestBase):
 		added = create_test_wiki_document(
 			self, "Added Later", parent=tree.space.root_group, slug=self._unique("added")
 		)
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		body = _make_request(self.TEST_CLIENT, "get", f"/{tree.space.route}/llms.txt").get_data(as_text=True)
 		self.assertIn(f"/{added.route}.md", body)
@@ -2975,6 +3109,33 @@ class TestStale404CacheInvalidation(WikiDocumentTestBase):
 		doc.reload()
 		self.assertEqual(doc.route, new_route)
 		self.assertIsInstance(self._resolve(new_route), WikiDocumentRenderer)
+
+
+class TestSpaceRouteRename(WikiDocumentTestBase):
+	def test_update_routes_moves_root_and_nested_routes(self):
+		old_route = f"ur-{frappe.generate_hash(length=6)}"
+		space = create_test_wiki_space(self, f"Space {old_route}", old_route, None)
+		group = create_test_wiki_document(self, "Group", parent=space.root_group, slug="group", is_group=True)
+		page = create_test_wiki_document(self, "Page", parent=group.name, slug="page")
+		self.assertEqual(page.route, f"{old_route}/group/page")
+
+		new_route = f"{old_route}-renamed"
+		space.reload()
+		result = space.update_routes(new_route)
+
+		self.assertEqual(result["updated_count"], 3)
+		routes = {
+			name: frappe.db.get_value("Wiki Document", name, "route")
+			for name in (space.root_group, group.name, page.name)
+		}
+		self.assertEqual(
+			routes,
+			{
+				space.root_group: new_route,
+				group.name: f"{new_route}/group",
+				page.name: f"{new_route}/group/page",
+			},
+		)
 
 
 class TestSpaceUrlFirstPage(WikiDocumentTestBase):
@@ -3547,20 +3708,7 @@ class TestReaderRouteXSS(unittest.TestCase):
 	double-quoted HTML attribute. Without both, a route like `x'),alert(1)//`
 	breaks out of the JS string and runs for every reader (stored XSS)."""
 
-	# A route crafted to break out of a single-quoted JS string literal.
-	PAYLOAD = "s/x'),alert(document.domain)//"
-
-	def _assert_route_is_safe(self, html):
-		# The vulnerable pattern is a single-quoted JS literal; after the fix
-		# every call passes a double-quoted, entity-encoded literal instead.
-		self.assertNotIn("navigateTo('", html)
-		# The route's own single quote is unicode-escaped by tojson, so it can
-		# never terminate the JS string — no `'),alert(...)//'` breakout survives.
-		self.assertNotIn("//')", html)
-		self.assertIn("\\u0027", html)
-
-	def test_sidebar_tree_macro_escapes_route_in_alpine_expressions(self):
-		"""render_wiki_tree feeds node.route into navigateTo/prefetch/:class."""
+	def test_sidebar_tree_macro_keeps_route_and_title_out_of_scripts(self):
 		template = (
 			'{% from "templates/wiki/macros/sidebar_tree.html" import render_wiki_tree %}'
 			"{{ render_wiki_tree(nodes) }}"
@@ -3569,13 +3717,31 @@ class TestReaderRouteXSS(unittest.TestCase):
 			"is_group": 0,
 			"is_external_link": 0,
 			"name": "n1",
-			"route": self.PAYLOAD,
-			"title": "Evil",
+			"route": 'x" onmouseover="alert(1)',
+			"title": "<img src=x onerror=alert(2)>",
 			"children": [],
 		}
 		html = frappe.render_template(template, {"nodes": [node]})
-		self.assertIn("navigateTo(&#34;", html)  # escaped double-quoted literal used
-		self._assert_route_is_safe(html)
+		self.assertIn('href="/x&#34; onmouseover=&#34;alert(1)"', html)
+		self.assertIn("&lt;img src=x onerror=alert(2)&gt;</a>", html)
+		self.assertNotIn("@click", html)
+		self.assertNotIn("<img", html)
+
+	def test_sidebar_tree_macro_opens_ancestors_and_marks_current_page(self):
+		template = (
+			'{% from "templates/wiki/macros/sidebar_tree.html" import render_wiki_tree %}'
+			"{{ render_wiki_tree(nodes, current_route='s/deep', expanded_nodes=expanded) }}"
+		)
+		page = {"is_group": 0, "is_external_link": 0, "name": "p1", "title": "Deep", "children": []}
+		nodes = [
+			{"is_group": 1, "name": "g1", "title": "Open", "children": [{**page, "route": "s/deep"}]},
+			{"is_group": 1, "name": "g2", "title": "Shut", "children": [{**page, "route": "s/other"}]},
+		]
+		html = frappe.render_template(template, {"nodes": nodes, "expanded": {"g1"}})
+		self.assertIn('<details data-node-id="g1" open>', html)
+		self.assertIn('<details data-node-id="g2">', html)
+		self.assertIn('href="/s/deep" title="Deep" aria-current="page"', html)
+		self.assertEqual(html.count("aria-current"), 1)
 
 	def test_sidebar_tree_macro_escapes_quotes_in_link_attributes(self):
 		template = (
@@ -3673,7 +3839,7 @@ class TestOGImageEndpoint(OGImageTestBase):
 	TEST_CLIENT = get_test_client()
 
 	def _get(self, route, **kwargs):
-		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		return _make_request(
 			self.TEST_CLIENT,
 			"get",

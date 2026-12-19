@@ -188,7 +188,7 @@
 										</Tooltip>
 									</div>
 									<div class="mt-1.5 truncate text-sm text-ink-gray-5">
-										/{{ space.route }}
+										<bdi dir="ltr">/{{ space.route }}</bdi>
 									</div>
 								</div>
 							</ListCell>
@@ -208,10 +208,12 @@
 										class="lucide-file-text size-3.5 shrink-0 text-ink-gray-4"
 										aria-hidden="true"
 									/>
-									<span class="font-mono tabular-nums">
-										{{ statsFor(space.name).pages }}
+									<span dir="auto" class="flex items-center gap-1.5">
+										<span class="font-mono tabular-nums">
+											{{ statsFor(space.name).pages }}
+										</span>
+										{{ pageUnit(statsFor(space.name).pages) }}
 									</span>
-									{{ pageUnit(statsFor(space.name).pages) }}
 								</span>
 							</ListCell>
 

@@ -1,6 +1,7 @@
 import type { APIRequestContext, Browser, Page } from '@playwright/test';
 import { expect, test } from '../fixtures';
 import { createDoc } from '../helpers/frappe';
+import { editPage } from '../helpers/wiki';
 
 /**
  * A space with contributions switched off cannot open a change request, so a
@@ -78,7 +79,7 @@ test('a reader who cannot contribute gets the read-only tree, not a dead New pag
 	await context.close();
 });
 
-test('a reader who may contribute still gets New page', async ({
+test('a reader who may contribute gets Edit, and New page in the sidebar and the palette', async ({
 	browser,
 	request,
 	wiki,
@@ -99,9 +100,10 @@ test('a reader who may contribute still gets New page', async ({
 	);
 	const page = await context.newPage();
 	await page.goto(space.url());
-	await expect(page.getByRole('button', { name: 'New page' })).toBeVisible({
-		timeout: 15000,
-	});
+	await expect(editButton(page)).toBeVisible({ timeout: 15000 });
+	await expect(
+		page.getByRole('complementary').getByRole('button', { name: 'New page' }),
+	).toBeVisible();
 
 	const palette = page.getByRole('dialog');
 	await page.keyboard.press('ControlOrMeta+k');
@@ -110,9 +112,15 @@ test('a reader who may contribute still gets New page', async ({
 	await context.close();
 });
 
+function editButton(page: Page) {
+	return page
+		.getByRole('main')
+		.getByRole('button', { name: 'Edit', exact: true });
+}
+
 async function delayBootstrap(page: Page) {
 	await page.route(
-		'**/wiki.api.wiki_space.get_space_bootstrap',
+		'**/wiki.api.wiki_space.get_space_bootstrap?*',
 		async (route) => {
 			await new Promise((resolve) => setTimeout(resolve, 3000));
 			await route.continue();
@@ -143,7 +151,7 @@ test('a reader opening a page never asks for a change request while the space lo
 	const page = await context.newPage();
 	const changeRequestCalls: string[] = [];
 	page.on('request', (req) => {
-		if (req.url().includes('get_or_create_draft_change_request')) {
+		if (req.method() !== 'GET' && req.url().includes('wiki_change_request.')) {
 			changeRequestCalls.push(req.url());
 		}
 	});
@@ -157,16 +165,16 @@ test('a reader opening a page never asks for a change request while the space lo
 	// Still inside the bootstrap delay: the page is up, the capabilities are
 	// not. A one-shot check, since a retrying one would wait out the delay.
 	await page.waitForTimeout(1500);
-	expect(await page.getByText('Drafting Changes').isVisible()).toBe(false);
+	expect(await editButton(page).isVisible()).toBe(false);
 	await expect(page.getByText('Read-only')).toBeVisible({ timeout: 15000 });
 	await expect(page.getByText('Content for Alpha')).toBeVisible();
-	await expect(page.getByText('Drafting Changes')).toBeHidden();
+	await expect(editButton(page)).toBeHidden();
 	expect(changeRequestCalls).toEqual([]);
 
 	await context.close();
 });
 
-test('a contributor opening a page can still edit once the space loads', async ({
+test('a contributor opening a page can Edit once the space loads', async ({
 	browser,
 	request,
 	wiki,
@@ -189,14 +197,44 @@ test('a contributor opening a page can still edit once the space loads', async (
 	await delayBootstrap(page);
 	await page.goto(space.url('page', space.page('Alpha').name));
 
-	await expect(page.getByText('Drafting Changes')).toBeVisible({
-		timeout: 15000,
-	});
+	await expect(editButton(page)).toBeVisible({ timeout: 15000 });
 	await expect(page.getByText('Content for Alpha')).toBeVisible();
 	await expect(page.getByText('Read-only')).toBeHidden();
-	await expect(
-		page.locator('.ProseMirror[contenteditable="true"]'),
-	).toBeVisible();
+	await editPage(page);
+
+	await context.close();
+});
+
+test('a reader opening a page gets no forbidden requests', async ({
+	browser,
+	request,
+	wiki,
+}, info) => {
+	const stamp = Date.now().toString(36);
+	const { email, password } = await seedReader(request, stamp);
+	const space = await wiki.space({
+		space_name: `ReaderNo403${stamp}`,
+		roles: [{ role: 'Wiki User', permission_level: 'Read' }],
+		pages: [{ title: 'Alpha' }],
+	});
+
+	const context = await signIn(
+		browser,
+		info.project.use.baseURL,
+		email,
+		password,
+	);
+	const page = await context.newPage();
+	const forbidden: string[] = [];
+	page.on('response', (res) => {
+		if (res.status() === 403) forbidden.push(res.url());
+	});
+	await page.goto(space.url('page', space.page('Alpha').name));
+
+	await expect(editButton(page)).toBeVisible({ timeout: 15000 });
+	await expect(page.getByText('Content for Alpha')).toBeVisible();
+	await page.waitForLoadState('networkidle');
+	expect(forbidden).toEqual([]);
 
 	await context.close();
 });

@@ -28,18 +28,23 @@ export async function clickSidebarAddOption(
 	option: 'New Page' | 'New Group' | 'External Link',
 ) {
 	if (option === 'New Page') {
-		await newPageButton(page).click();
+		await openNewPageDialog(page);
 		return;
 	}
+	await expect(newPageButton(page)).toBeVisible({ timeout: 15000 });
 	await page.locator('button[title="Add a group or link"]').click();
 	await page.getByRole('menuitem', { name: option }).click();
+	await expectDialog(
+		page,
+		option === 'New Group' ? /Create New Group/ : /External Link/,
+	);
 }
 
 /**
- * The sidebar's own "New page" button, which renders whether or not the space
- * already has pages. Scoped to the sidebar: an empty space draws a second
- * "New page" in the content column (spec 02 phase 5), so the name alone is
- * ambiguous there. The mobile tree lives in a drawer that is an aside too.
+ * The sidebar's own "New page" button, shown to anyone who can edit. Scoped to
+ * the sidebar: an empty space draws a second "New page" in the content column
+ * (spec 02 phase 5), so the name alone is ambiguous there. The mobile tree
+ * lives in a drawer that is an aside too.
  */
 export function newPageButton(page: Page) {
 	return page
@@ -48,11 +53,57 @@ export function newPageButton(page: Page) {
 		.first();
 }
 
-/**
- * Start creating a page from the sidebar. Leaves the create dialog open.
- */
+/** Row actions show only in edit mode; a space in read mode gets there through Edit. */
+export async function showSidebarActions(page: Page) {
+	const edit = page
+		.getByRole('main')
+		.getByRole('button', { name: 'Edit', exact: true });
+	const draftCard = page
+		.locator('aside')
+		.getByRole('button', { name: 'More actions' });
+	await expect(edit.or(draftCard)).toBeVisible({ timeout: 15000 });
+	if (await edit.isVisible()) await editPage(page);
+}
+
+/** Start creating a page from the sidebar. Leaves the create dialog open. */
 export async function openNewPageDialog(page: Page) {
+	await expect(newPageButton(page)).toBeVisible({ timeout: 15000 });
 	await newPageButton(page).click();
+	await expectDialog(page, /Create New (Page|Group)/);
+}
+
+/** Click the page header's Edit and wait for the editor to take focus. */
+export async function editPage(page: Page) {
+	await page
+		.getByRole('main')
+		.getByRole('button', { name: 'Edit', exact: true })
+		.click();
+	// The editor shows before its deferred autofocus runs; keys typed in between are lost.
+	await expect(
+		page.locator('.ProseMirror[contenteditable="true"]'),
+	).toBeFocused({ timeout: 15000 });
+}
+
+/** Pick an item from a page's row menu in the sidebar tree. */
+export async function openTreeRowMenuItem(
+	page: Page,
+	title: string,
+	item: string,
+) {
+	await showSidebarActions(page);
+	const row = page
+		.locator('aside [role="treeitem"]', { hasText: title })
+		.first();
+	await row.hover();
+	await row.locator('> div').first().locator('button').last().click();
+	await page.getByRole('menuitem', { name: item }).click();
+}
+
+/** Read-mode actions start a change request first, so their dialog can take a moment. */
+async function expectDialog(page: Page, title: RegExp) {
+	await expect(page.getByRole('dialog').filter({ hasText: title })).toBeVisible(
+		{ timeout: 15000 },
+	);
 }
 
 /**
@@ -114,11 +165,16 @@ export async function createDraftAndOpenEditor(
 	await openNewPageDialog(page);
 	await page.getByLabel('Title').fill(title);
 	await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click();
-	await page.waitForLoadState('networkidle');
+	// Save starts the change request first, so the draft route can take a moment.
+	await page.waitForURL(/\/draft\//, { timeout: 15000 });
 
 	const editor = page.locator('.ProseMirror').first();
 	for (let attempt = 0; attempt < 3; attempt++) {
-		if (await editor.isVisible({ timeout: 5000 }).catch(() => false)) break;
+		const shown = await editor
+			.waitFor({ state: 'visible', timeout: 5000 })
+			.then(() => true)
+			.catch(() => false);
+		if (shown) break;
 		await page.reload();
 		await page.waitForLoadState('networkidle');
 		await page
@@ -145,6 +201,7 @@ export async function createDraftAndOpenEditor(
  */
 export interface WikiSpace {
 	name: string;
+	space_name: string;
 	route: string;
 	is_published?: boolean;
 	creation?: string;
@@ -178,16 +235,22 @@ export function generateWikiTitle(prefix = 'Test Page'): string {
 	return `${prefix} ${timestamp}-${random}`;
 }
 
-/**
- * The doc key of the draft currently open in the editor.
- *
- * A page created through the sidebar first lands on a temp key
- * (`/draft/tmp_…`) and is promoted to its real doc key once the create
- * round-trips. Reading the segment straight after the create therefore yields a
- * key no Wiki Document will ever carry — this waits for the promotion instead.
- */
+/** Wait until the server has the pages created in the sidebar. */
+export async function waitForPageCreated(page: Page) {
+	await page.waitForFunction(() => {
+		const store = (
+			window as unknown as {
+				__draftStore?: { pending: { type: string }[] };
+			}
+		).__draftStore;
+		return store && !store.pending.some((m) => m.type === 'create_node');
+	});
+}
+
+/** The doc key of the draft open in the editor, once the server has the page. */
 export async function currentDraftDocKey(page: Page): Promise<string> {
-	await page.waitForURL(/\/draft\/(?!tmp_)[^/?#]+/, { timeout: 15000 });
+	await page.waitForURL(/\/draft\/[^/?#]+/, { timeout: 15000 });
+	await waitForPageCreated(page);
 	const match = page.url().match(/\/draft\/([^/?#]+)/);
 	return decodeURIComponent(match?.[1] ?? '');
 }
@@ -204,4 +267,13 @@ export async function currentDraftDocKey(page: Page): Promise<string> {
 export async function saveEditor(page: Page) {
 	await page.locator('.ProseMirror').first().click();
 	await page.keyboard.press('ControlOrMeta+s');
+}
+
+/**
+ * The sidebar's sync alert only speaks when something is in flight or wrong;
+ * a settled draft shows nothing at all. "Saved" is therefore the absence of
+ * the alert, not a label to wait for.
+ */
+export async function expectSyncSettled(page: Page, timeout = 5000) {
+	await expect(page.getByTestId('sync-state-alert')).toBeHidden({ timeout });
 }

@@ -3,15 +3,20 @@
 
 import hashlib
 import json
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 import frappe
 
 from wiki.tests import WikiTestCase as FrappeTestCase
 from wiki.wiki import git_sync
 from wiki.wiki.git_sync import (
+	LocalFolder,
 	build_nodes,
 	build_nodes_from_config,
 	load_wiki_config,
+	preview_local_docs,
 	strip_front_matter,
 	strip_title_heading,
 	sync_space,
@@ -73,11 +78,17 @@ class _FakeRepo:
 		val = self.files[self._path_for(sha)]
 		return val if isinstance(val, bytes) else val.encode()
 
-	def install(self, monkeypatch_target):
-		git_sync._fetch_head_sha = lambda repo, branch, token=None: self.head_sha
-		git_sync._fetch_tree = lambda repo, ref, token=None: self.tree()
-		git_sync._fetch_blob = lambda repo, sha, token=None: self.blob(sha)
-		git_sync._fetch_blob_bytes = lambda repo, sha, token=None: self.blob_bytes(sha)
+	def install(self, test):
+		fakes = {
+			"_fetch_head_sha": lambda repo, branch, token=None: self.head_sha,
+			"_fetch_tree": lambda repo, ref, token=None: self.tree(),
+			"_fetch_blob": lambda repo, sha, token=None: self.blob(sha),
+			"_fetch_blob_bytes": lambda repo, sha, token=None: self.blob_bytes(sha),
+		}
+		for name, fake in fakes.items():
+			patcher = patch.object(git_sync, name, fake)
+			patcher.start()
+			test.addCleanup(patcher.stop)
 
 
 class TestGitSyncInference(FrappeTestCase):
@@ -777,6 +788,25 @@ class TestGitSyncApply(FrappeTestCase):
 		children = {d.source_path for d in docs if d.parent_wiki_document == group.name}
 		self.assertEqual(children, {"docs/api/auth.md", "docs/api/users.md"})
 
+	def test_sync_revision_stores_source_commit(self):
+		from wiki.api.history import get_space_history
+
+		space = _make_synced_space()
+		frappe.db.set_value("Wiki Space", space.name, "docs_subdir", "docs")
+		repo = _FakeRepo({"docs/intro.md": "# Intro"}, head_sha="sha1")
+		repo.install(self)
+		sync_space(space.name)
+		repo.files = {"docs/intro.md": "# Intro\nmore"}
+		repo.head_sha = "sha2"
+		sync_space(space.name)
+
+		main = frappe.db.get_value("Wiki Space", space.name, "main_revision")
+		self.assertEqual(frappe.db.get_value("Wiki Revision", main, "source_commit"), "sha2")
+		self.assertEqual(
+			[(v["source"], v["source_commit"]) for v in get_space_history(space.name)["versions"]],
+			[("sync", "sha2"), ("sync", "sha1")],
+		)
+
 	def test_noop_sync_when_head_sha_unchanged(self):
 		space = _make_synced_space()
 		frappe.db.set_value("Wiki Space", space.name, "docs_subdir", "docs")
@@ -923,12 +953,12 @@ class TestGitSyncSpaceControls(FrappeTestCase):
 		"""Deleting a space tears down its documents, revisions and root group —
 		without the on_trash cascade these links raise LinkExistsError."""
 		space = _make_synced_space()
-		leaf = frappe.get_doc(
+		group = frappe.get_doc(
 			{
 				"doctype": "Wiki Document",
-				"title": "Leaf",
-				"route": f"{space.route}/leaf",
-				"content": "# Leaf",
+				"title": "Group",
+				"route": f"{space.route}/group",
+				"is_group": 1,
 				"parent_wiki_document": space.root_group,
 				"wiki_space": space.name,
 			}
@@ -937,9 +967,9 @@ class TestGitSyncSpaceControls(FrappeTestCase):
 			{
 				"doctype": "Wiki Document",
 				"title": "Nested",
-				"route": f"{space.route}/leaf/nested",
+				"route": f"{space.route}/group/nested",
 				"content": "# Nested",
-				"parent_wiki_document": leaf.name,
+				"parent_wiki_document": group.name,
 				"wiki_space": space.name,
 			}
 		).insert(ignore_permissions=True)
@@ -1101,6 +1131,62 @@ class TestGitSyncImages(FrappeTestCase):
 		nodes, _, _ = build_nodes("acme/docs", repo.tree(), "docs", space=space)
 		content = next(n for n in nodes if n["source_path"] == "docs/p.md")["content"]
 		self.assertIn("./gone.png", content)
+		self.assertEqual(self._files_for(space), [])
+
+	def test_picture_light_and_dark_images_imported(self):
+		self._set_webp(False)
+		space = _make_synced_space()
+		md = (
+			"# P\n<picture>\n"
+			'  <source srcset="img/shot-dark.png" media="(prefers-color-scheme: dark)">\n'
+			'  <img src="img/shot-light.png" alt="Editor">\n'
+			"</picture>"
+		)
+		repo = _FakeRepo(
+			{
+				"docs/p.md": md,
+				"docs/img/shot-dark.png": _PNG_1x1,
+				"docs/img/shot-light.png": _PNG_1x1 + b"\x00",
+			}
+		)
+		repo.install(self)
+
+		nodes, _, _ = build_nodes("acme/docs", repo.tree(), "docs", space=space)
+		content = next(n for n in nodes if n["source_path"] == "docs/p.md")["content"]
+		self.assertRegex(
+			content, r'<source srcset="/files/gitimg-[^"]+\.png" media="\(prefers-color-scheme: dark\)">'
+		)
+		self.assertRegex(content, r'<img src="/files/gitimg-[^"]+\.png" alt="Editor">')
+		self.assertEqual(len(self._files_for(space)), 2)
+
+	def test_srcset_candidates_keep_their_descriptors(self):
+		self._set_webp(False)
+		space = _make_synced_space()
+		repo = _FakeRepo(
+			{
+				"docs/p.md": "# P\n<img srcset='a.png 1x, https://x.test/a@2x.png 2x' src='a.png'>",
+				"docs/a.png": _PNG_1x1,
+			}
+		)
+		repo.install(self)
+
+		nodes, _, _ = build_nodes("acme/docs", repo.tree(), "docs", space=space)
+		content = next(n for n in nodes if n["source_path"] == "docs/p.md")["content"]
+		self.assertRegex(
+			content,
+			r"<img srcset='/files/gitimg-[^ ]+\.png 1x, https://x\.test/a@2x\.png 2x' src='/files/gitimg-[^']+\.png'>",
+		)
+
+	def test_html_images_outside_the_repo_untouched(self):
+		self._set_webp(False)
+		space = _make_synced_space()
+		md = '# P\n<img src="https://x.test/a.png"> <img src="/files/b.png"> <img src="gone.png"> <source srcset="a.png,b.png 2x">'
+		repo = _FakeRepo({"docs/p.md": md})
+		repo.install(self)
+
+		nodes, _, _ = build_nodes("acme/docs", repo.tree(), "docs", space=space)
+		content = next(n for n in nodes if n["source_path"] == "docs/p.md")["content"]
+		self.assertEqual(content, md)
 		self.assertEqual(self._files_for(space), [])
 
 	def test_reimport_is_sha_idempotent(self):
@@ -1358,3 +1444,134 @@ class TestGitSyncFrontMatter(FrappeTestCase):
 			order_by="sort_order asc",
 		)
 		self.assertEqual([d.source_path for d in docs], ["docs/b.md", "docs/a.md", "docs/c.md"])
+
+
+class TestLocalDocsPreview(FrappeTestCase):
+	"""A docs folder on disk syncs through the same engine as a GitHub repo."""
+
+	def setUp(self):
+		self.folder = Path(tempfile.mkdtemp())
+		self.write(".wiki.yml", "sidebar:\n  - label: Guides\n    items:\n      - guides/setup.md\n")
+		self.write(
+			"guides/setup.md", "---\ntitle: Setup\n---\nRead [the FAQ](faq.md).\n\n![Logo](../img/logo.png)\n"
+		)
+		self.write("guides/faq.md", "# FAQ\nNot in the sidebar, so not synced.\n")
+		(self.folder / "img").mkdir()
+		(self.folder / "img/logo.png").write_bytes(_PNG_1x1)
+		(self.folder / ".git").mkdir()
+		self.write(".git/HEAD", "ref: refs/heads/main\n")
+		self.route = f"preview-{frappe.generate_hash(length=6)}"
+		developer_mode = patch.dict(frappe.conf, {"developer_mode": 1})
+		developer_mode.start()
+		self.addCleanup(developer_mode.stop)
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def write(self, path, content):
+		(self.folder / path).parent.mkdir(parents=True, exist_ok=True)
+		(self.folder / path).write_text(content)
+
+	def pages(self, space):
+		return frappe.get_all(
+			"Wiki Document",
+			filters={"route": ["like", f"{space.route}/%"], "is_group": 0},
+			fields=["title", "content"],
+		)
+
+	def test_folder_reads_like_a_repo_tree(self):
+		folder = LocalFolder(self.folder)
+		tree = folder.get_tree()
+		blobs = {entry["path"]: entry["sha"] for entry in tree if entry["type"] == "blob"}
+
+		self.assertIn(".wiki.yml", blobs)
+		self.assertNotIn(".git/HEAD", blobs)
+		self.assertIn({"path": "guides", "type": "tree", "sha": ""}, tree)
+		# git's own blob hash, so the SHA matches what GitHub reports for the same file.
+		self.assertEqual(
+			blobs["img/logo.png"], hashlib.sha1(b"blob %d\0" % len(_PNG_1x1) + _PNG_1x1).hexdigest()
+		)
+		self.assertEqual(folder.get_blob_bytes(blobs["img/logo.png"]), _PNG_1x1)
+
+	def test_preview_creates_a_synced_space_with_the_folder_pages(self):
+		space = preview_local_docs(self.folder, self.route)
+
+		self.assertTrue(space.git_synced)
+		self.assertEqual(space.last_sync_status, "Success")
+		pages = self.pages(space)
+		self.assertEqual([page.title for page in pages], ["Setup"])
+		self.assertRegex(pages[0].content, r"!\[Logo\]\(/files/gitimg-[^)]+\)")
+		log = frappe.get_last_doc("Wiki Git Sync Log", filters={"wiki_space": space.name})
+		self.assertEqual(log.trigger, "Local")
+
+	def test_preview_reuses_the_space_and_skips_an_unchanged_folder(self):
+		first = preview_local_docs(self.folder, self.route)
+		second = preview_local_docs(self.folder, self.route)
+
+		self.assertEqual(first.name, second.name)
+		log = frappe.get_last_doc("Wiki Git Sync Log", filters={"wiki_space": first.name})
+		self.assertEqual(log.status, "No Change")
+
+		self.write("guides/setup.md", "---\ntitle: Set up\n---\nChanged.\n")
+		third = preview_local_docs(self.folder, self.route)
+		self.assertEqual(third.name, first.name)
+		self.assertEqual([page.title for page in self.pages(third)], ["Set up"])
+
+	def test_sync_deletes_images_no_page_uses(self):
+		space = preview_local_docs(self.folder, self.route)
+		uploaded = frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": "uploaded.png",
+				"attached_to_doctype": "Wiki Space",
+				"attached_to_name": space.name,
+				"content": _PNG_1x1,
+			}
+		).insert()
+		old_url = frappe.get_value(
+			"File", {"attached_to_name": space.name, "file_name": ["like", "gitimg-%"]}, "file_url"
+		)
+
+		(self.folder / "img/logo.png").write_bytes(_PNG_1x1 + b"\0")
+		preview_local_docs(self.folder, self.route)
+
+		images = frappe.get_all(
+			"File",
+			filters={"attached_to_name": space.name, "file_name": ["like", "gitimg-%"]},
+			pluck="file_url",
+		)
+		self.assertEqual(len(images), 1)
+		self.assertNotEqual(images[0], old_url)
+		self.assertIn(images[0], self.pages(space)[0].content)
+		self.assertTrue(frappe.db.exists("File", uploaded.name))
+
+	def test_preview_matches_a_space_that_syncs_a_docs_folder(self):
+		space = _make_synced_space(docs_subdir="docs")
+		frappe.db.set_value("Wiki Space", space.name, "route", self.route)
+
+		preview_local_docs(self.folder, self.route)
+
+		pages = frappe.get_all(
+			"Wiki Document",
+			filters={"route": ["like", f"{self.route}/%"], "is_group": 0},
+			fields=["title", "source_path"],
+		)
+		# The paths match the repository, so the pages and their Edit on GitHub links stay right.
+		self.assertEqual(
+			[(page.title, page.source_path) for page in pages], [("Setup", "docs/guides/setup.md")]
+		)
+
+	def test_preview_refuses_a_space_that_is_not_synced(self):
+		space = frappe.get_doc(
+			{"doctype": "Wiki Space", "space_name": "Handwritten", "route": self.route}
+		).insert()
+
+		with self.assertRaises(frappe.ValidationError):
+			preview_local_docs(self.folder, self.route)
+		self.assertEqual(self.pages(space), [])
+
+	def test_preview_needs_developer_mode(self):
+		with patch.dict(frappe.conf, {"developer_mode": 0}):
+			with self.assertRaises(frappe.ValidationError):
+				preview_local_docs(self.folder, self.route)
+		self.assertFalse(frappe.db.exists("Wiki Space", {"route": self.route}))

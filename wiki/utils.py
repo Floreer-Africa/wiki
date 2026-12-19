@@ -45,7 +45,7 @@ def _lucide_table() -> dict:
 	try:
 		# The filename is a fixed literal resolved under the wiki app root, never
 		# user input, so this is not a traversal vector.
-		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
+		# nosemgrep: frappe-security-file-traversal
 		with open(frappe.get_app_path("wiki", "lucide_icons.json")) as f:
 			return json.load(f)
 	except (OSError, ValueError):
@@ -67,7 +67,7 @@ def get_asset_hash(path: str) -> str:
 	# `path` is always a trusted literal from our own templates (never user input),
 	# and is resolved under the wiki app root, so this is not a traversal vector.
 	try:
-		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
+		# nosemgrep: frappe-security-file-traversal
 		with open(frappe.get_app_path("wiki", *path.split("/"))) as f:
 			return get_content_hash(f.read())
 	except OSError:
@@ -96,16 +96,16 @@ def check_app_permission():
 
 
 def add_wiki_user_role(doc, event=None):
-	if not any(r.role == "Wiki User" for r in doc.get("roles", [])):
-		frappe.get_doc(
-			{
-				"doctype": "Has Role",
-				"parent": doc.name,
-				"parenttype": "User",
-				"parentfield": "roles",
-				"role": "Wiki User",
-			}
-		).insert(ignore_permissions=True)
+	"""Give a new User the "Wiki User" role (User `before_insert`).
+
+	The role goes onto the caller's own document before User.validate runs, so the role
+	rules apply (remove_disabled_roles, role profiles, user types) and the row is inserted
+	with the User. Upstream inserted a Has Role row in `after_insert`, which skipped those
+	rules and was deleted by the caller's next save of the same object, such as portal
+	sign_up's add_roles (PR-Foundry/framework#451).
+	"""
+	if frappe.db.exists("Role", "Wiki User"):
+		doc.append_roles("Wiki User")
 
 
 # The palette a space's tint may resolve to, mirroring `SPACE_COLORS` in
@@ -184,3 +184,15 @@ def space_mark(space) -> dict:
 		return {**mark, "mode": "logo", "image": logo}
 
 	return mark
+
+
+def see_latest_rows_after_lock_wait() -> None:
+	"""Make a locking read return the latest committed row, as MariaDB did before 11.6.
+
+	From 11.6, innodb_snapshot_isolation rejects a locking read of a row changed since the
+	transaction's snapshot with error 1020, and the wiki's locks rely on that read.
+	"""
+	if frappe.db.db_type != "mariadb":
+		return
+	if frappe.db.sql("show variables like 'innodb_snapshot_isolation'"):
+		frappe.db.sql("set session innodb_snapshot_isolation = off")

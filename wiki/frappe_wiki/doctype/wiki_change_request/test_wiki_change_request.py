@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.core.doctype.user_permission.test_user_permission import create_user
+from frappe.utils import add_days, now_datetime
 
 from wiki.api.wiki_space import _pending_revision_spaces
 from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import (
@@ -22,12 +23,15 @@ from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import (
 	delete_cr_page,
 	diff_change_request,
 	get_change_request,
+	get_change_request_review,
 	get_cr_page,
 	get_cr_tree,
+	get_editable_change_request,
 	get_merge_conflicts,
 	get_or_create_draft_change_request,
 	has_revision_changes,
 	list_change_requests,
+	list_open_change_requests,
 	merge_change_request,
 	merge_content_three_way,
 	move_cr_page,
@@ -43,8 +47,8 @@ from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import (
 	withdraw_change_request,
 )
 from wiki.frappe_wiki.doctype.wiki_revision.wiki_revision import (
+	create_revision,
 	create_revision_from_live_tree,
-	get_effective_revision_item_map,
 	get_revision_item_map,
 )
 from wiki.tests import WikiTestCase as FrappeTestCase
@@ -108,9 +112,7 @@ class TestWikiChangeRequest(FrappeTestCase):
 		self.assertEqual(overlay_count, 0)
 
 		# But the effective tree has all items (root + page)
-		from wiki.frappe_wiki.doctype.wiki_revision.wiki_revision import get_effective_revision_item_map
-
-		effective = get_effective_revision_item_map(cr.head_revision)
+		effective = get_revision_item_map(cr.head_revision)
 		self.assertEqual(len(effective), 2)
 
 	def test_create_update_page_in_cr(self):
@@ -340,6 +342,32 @@ class TestWikiChangeRequest(FrappeTestCase):
 		self.assertEqual(location["base"]["total"], 2)
 		self.assertIsInstance(location["base"]["path"], list)
 
+	def test_review_reports_where_each_changed_page_lives(self):
+		space = create_test_wiki_space()
+		guides = create_test_wiki_document(space.root_group, title="Guides", is_group=1)
+		edited = create_test_wiki_document(guides.name, title="Edited")
+		removed = create_test_wiki_document(guides.name, title="Removed")
+		guides_key, edited_key, removed_key = (
+			frappe.get_value("Wiki Document", doc.name, "doc_key") for doc in (guides, edited, removed)
+		)
+
+		cr = create_change_request(space.name, "CR locations")
+		result = apply_cr_operations(
+			cr.name,
+			None,
+			[
+				{"type": "create_node", "temp_key": "tmp-1", "title": "Added", "parent_key": guides_key},
+				{"type": "update_content", "doc_key": edited_key, "content": "changed"},
+				{"type": "delete_node", "doc_key": removed_key},
+			],
+		)
+		added_key = result["temp_key_map"]["tmp-1"]
+
+		pages = {p["doc_key"]: p for p in get_change_request_review(cr.name)["pages"]}
+		self.assertEqual(pages[added_key]["location"]["head"]["path"], ["Guides"])
+		self.assertEqual(pages[edited_key]["location"]["head"]["path"], ["Guides"])
+		self.assertEqual(pages[removed_key]["location"]["base"]["path"], ["Guides"])
+
 	def test_diff_skips_order_index_churn_with_unchanged_position(self):
 		"""Reordering renumbers every sibling, but pages that didn't actually move
 		(same position) must not show up as spurious 'reordered' changes."""
@@ -507,6 +535,62 @@ class TestWikiChangeRequest(FrappeTestCase):
 		cr_doc = frappe.get_doc("Wiki Change Request", cr.name)
 		self.assertEqual(cr_doc.status, "Merged")
 
+	def test_structural_merge_renumbers_nested_set_once(self):
+		space = create_test_wiki_space()
+		group_a = create_test_wiki_document(space.root_group, title="Group A", is_group=1)
+		group_b = create_test_wiki_document(space.root_group, title="Group B", is_group=1)
+		moved = create_test_wiki_document(group_a.name, title="Moved")
+		removed = create_test_wiki_document(group_a.name, title="Removed")
+		later_space = create_test_wiki_space()
+		create_test_wiki_document(later_space.root_group, title="Later Page")
+
+		root_key, group_b_key, moved_key, removed_key = (
+			frappe.get_value("Wiki Document", doc, "doc_key")
+			for doc in (space.root_group, group_b.name, moved.name, removed.name)
+		)
+		cr = create_change_request(space.name, "Restructure")
+		new_group_key = create_cr_page(cr.name, root_key, "Group C", is_group=1, content="")
+		create_cr_page(cr.name, new_group_key, "New Page", content="new")
+		move_cr_page(cr.name, moved_key, group_b_key)
+		delete_cr_page(cr.name, removed_key)
+
+		with patch("frappe.utils.nestedset.update_nsm") as update_nsm:
+			_approve_and_merge(cr.name)
+
+		update_nsm.assert_not_called()
+		self.assertEqual(
+			frappe.db.get_value("Wiki Document", moved.name, "parent_wiki_document"), group_b.name
+		)
+		self.assertFalse(frappe.db.exists("Wiki Document", removed.name))
+		assert_nested_set_follows_parents(self, space.root_group, expected_size=6)
+		assert_nested_set_follows_parents(self, later_space.root_group, expected_size=2)
+		root_rgt = frappe.db.get_value("Wiki Document", space.root_group, "rgt")
+		self.assertEqual(frappe.db.get_value("Wiki Document", later_space.root_group, "lft"), root_rgt + 1)
+
+		# A normal insert after the merge goes through update_nsm, which trusts the numbering.
+		create_test_wiki_document(group_b.name, title="After Merge")
+		assert_nested_set_follows_parents(self, space.root_group, expected_size=7)
+		assert_nested_set_follows_parents(self, later_space.root_group, expected_size=2)
+
+	def test_merge_renumbers_the_space_a_page_is_pulled_back_from(self):
+		from wiki.api.wiki_space import reorder_wiki_documents
+
+		space = create_test_wiki_space()
+		page = create_test_wiki_document(space.root_group, title="Wanderer")
+		other_space = create_test_wiki_space()
+		create_test_wiki_document(other_space.root_group, title="Resident")
+		cr = create_change_request(space.name, "Rename")
+		update_cr_page(cr.name, frappe.get_value("Wiki Document", page.name, "doc_key"), {"title": "Renamed"})
+		reorder_wiki_documents(page.name, other_space.root_group, 0, json.dumps([page.name]))
+
+		_approve_and_merge(cr.name)
+
+		self.assertEqual(
+			frappe.db.get_value("Wiki Document", page.name, "parent_wiki_document"), space.root_group
+		)
+		assert_nested_set_follows_parents(self, space.root_group, expected_size=2)
+		assert_nested_set_follows_parents(self, other_space.root_group, expected_size=2)
+
 	def test_merge_conflict_content_creates_conflict(self):
 		space = create_test_wiki_space()
 		page = create_test_wiki_document(space.root_group, title="Page A", content="v1")
@@ -542,6 +626,42 @@ class TestWikiChangeRequest(FrappeTestCase):
 				_approve_and_merge(cr.name)
 
 		self.assertEqual(frappe.db.count("Wiki Merge Conflict", {"change_request": cr.name}), 1)
+
+	def test_edit_after_failed_merge_clears_stale_conflicts(self):
+		space = create_test_wiki_space()
+		page = create_test_wiki_document(space.root_group, title="Page A", content="v1")
+		cr = create_change_request(space.name, "CR 5d")
+
+		page_key = frappe.get_value("Wiki Document", page.name, "doc_key")
+		update_cr_page(cr.name, page_key, {"content": "cr-change"})
+		page.content = "main-change"
+		page.save()
+		with self.assertRaises(frappe.ValidationError):
+			_approve_and_merge(cr.name)
+
+		update_cr_page(cr.name, page_key, {"content": "main-change"})
+
+		self.assertEqual(frappe.db.get_value("Wiki Change Request", cr.name, "status"), "In Review")
+		self.assertEqual(frappe.db.count("Wiki Merge Conflict", {"change_request": cr.name}), 0)
+		approve_change_request(cr.name)
+		merge_change_request(cr.name)
+		self.assertEqual(frappe.db.get_value("Wiki Change Request", cr.name, "status"), "Merged")
+
+	def test_request_changes_clears_stale_conflicts(self):
+		space = create_test_wiki_space()
+		page = create_test_wiki_document(space.root_group, title="Page A", content="v1")
+		cr = create_change_request(space.name, "CR 5e")
+
+		page_key = frappe.get_value("Wiki Document", page.name, "doc_key")
+		update_cr_page(cr.name, page_key, {"content": "cr-change"})
+		page.content = "main-change"
+		page.save()
+		with self.assertRaises(frappe.ValidationError):
+			_approve_and_merge(cr.name)
+
+		request_changes(cr.name, "Rebase on the latest main.")
+
+		self.assertEqual(frappe.db.count("Wiki Merge Conflict", {"change_request": cr.name}), 0)
 
 	def test_retry_rejects_merged_change_request(self):
 		space = create_test_wiki_space()
@@ -626,7 +746,7 @@ class TestWikiChangeRequest(FrappeTestCase):
 			return lock(space_name)
 
 		def record_page_write(query, *args, **kwargs):
-			if re.match(r"\s*(update|insert into)\s+`tabWiki Document`", str(query), re.IGNORECASE):
+			if re.match(r'\s*(update|insert into)\s+[`"]tabWiki Document[`"]', str(query), re.IGNORECASE):
 				events.append("write page")
 			return sql(query, *args, **kwargs)
 
@@ -641,6 +761,42 @@ class TestWikiChangeRequest(FrappeTestCase):
 			first.title = "Page A v2"
 			first.save()
 			self.assertEqual(events[:2], ["lock space", "write page"], "desk save")
+
+	def test_structural_merge_locks_the_tree_before_the_first_page_write(self):
+		"""The nested set spans every space, so merges in different spaces deadlock without it."""
+		from wiki.frappe_wiki.doctype.wiki_change_request import wiki_change_request
+
+		space = create_test_wiki_space()
+		page = create_test_wiki_document(space.root_group, title="Page A")
+		events = []
+		lock = wiki_change_request.lock_wiki_tree
+		sql = frappe.db.sql
+
+		def record_lock():
+			events.append("lock tree")
+			return lock()
+
+		def record_page_write(query, *args, **kwargs):
+			if re.match(r'\s*(update|insert into)\s+[`"]tabWiki Document[`"]', str(query), re.IGNORECASE):
+				events.append("write page")
+			return sql(query, *args, **kwargs)
+
+		structural = create_change_request(space.name, "Add page")
+		root_key = frappe.db.get_value("Wiki Document", space.root_group, "doc_key")
+		create_cr_page(structural.name, root_key, "Page B", content="new")
+		content_only = create_change_request(space.name, "Edit page")
+		update_cr_page(content_only.name, page.doc_key, {"content": "edited"})
+
+		with (
+			patch.object(wiki_change_request, "lock_wiki_tree", side_effect=record_lock),
+			patch.object(frappe.db, "sql", side_effect=record_page_write),
+		):
+			_approve_and_merge(structural.name)
+			self.assertEqual(events[:2], ["lock tree", "write page"], "structural merge")
+
+			events.clear()
+			_approve_and_merge(content_only.name)
+			self.assertNotIn("lock tree", events, "content-only merge")
 
 	def test_check_outdated_sets_flag(self):
 		space = create_test_wiki_space()
@@ -711,16 +867,11 @@ class TestWikiChangeRequest(FrappeTestCase):
 		page_key = create_cr_page(cr.name, parent_key=root_key, title="Added")
 
 		module = "wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request"
-		with (
-			patch(f"{module}.get_revision_item_map", wraps=get_revision_item_map) as base_loader,
-			patch(
-				f"{module}.get_effective_revision_item_map", wraps=get_effective_revision_item_map
-			) as head_loader,
-		):
+		with patch(f"{module}.get_revision_item_map", wraps=get_revision_item_map) as loader:
 			tree = get_cr_tree(cr.name)
 
-		self.assertEqual(base_loader.call_count, 1)
-		self.assertEqual(head_loader.call_count, 1)
+		loaded = sorted(call.args[0] for call in loader.call_args_list)
+		self.assertEqual(loaded, sorted([cr.base_revision, cr.head_revision]))
 		node = next(node for node in tree["children"] if node["doc_key"] == page_key)
 		self.assertEqual(node["_changeType"], "added")
 
@@ -843,15 +994,58 @@ class TestWikiChangeRequest(FrappeTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			merge_change_request(cr.name)
 
-	def test_in_review_cr_is_locked_for_editing(self):
-		space = create_test_wiki_space()
-		create_test_wiki_document(space.root_group, title="Page A")
+	def _read_level_approver(self):
+		"""Can write any change request, but cannot merge in a space that gives Approvers Read."""
+		return create_user("cr-read-level-approver@example.com", "Wiki User", "Wiki Approver")
+
+	def test_in_review_cr_is_locked_for_other_contributors(self):
+		space = make_space(roles=[("Wiki Approver", "Read")])
 		cr = self._cr_with_change(space, "CR 11b")
 		root_key = frappe.get_value("Wiki Document", space.root_group, "doc_key")
-
 		submit_change_request(cr.name)
+
+		frappe.set_user(self._read_level_approver().name)
+		try:
+			with self.assertRaises(frappe.ValidationError):
+				create_cr_page(cr.name, root_key, "Another Page", content="nope")
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_author_edits_in_review_cr_without_leaving_review(self):
+		space = create_test_wiki_space()
+		create_test_wiki_document(space.root_group, title="Page A")
+		author = create_user("cr-review-author@example.com", "Wiki User")
+		frappe.set_user(author.name)
+		try:
+			cr = self._cr_with_change(space, "CR 11b2")
+			root_key = frappe.get_value("Wiki Document", space.root_group, "doc_key")
+			submit_change_request(cr.name)
+
+			create_cr_page(cr.name, root_key, "Follow-up Page", content="more")
+		finally:
+			frappe.set_user("Administrator")
+
+		self.assertEqual(frappe.db.get_value("Wiki Change Request", cr.name, "status"), "In Review")
+		titles = {item.get("title") for item in get_revision_item_map(cr.head_revision).values()}
+		self.assertIn("Follow-up Page", titles)
+
+	def test_writer_edit_sends_approved_cr_back_to_review(self):
+		space = create_test_wiki_space()
+		create_test_wiki_document(space.root_group, title="Page A")
+		cr = self._cr_with_change(space, "CR 11b3")
+		root_key = frappe.get_value("Wiki Document", space.root_group, "doc_key")
+		submit_change_request(cr.name)
+		approve_change_request(cr.name)
+
+		frappe.set_user(create_user("cr-review-writer@example.com", "Wiki User", "Wiki Approver").name)
+		try:
+			create_cr_page(cr.name, root_key, "Reviewer Fix", content="typo fixed")
+		finally:
+			frappe.set_user("Administrator")
+
+		self.assertEqual(frappe.db.get_value("Wiki Change Request", cr.name, "status"), "In Review")
 		with self.assertRaises(frappe.ValidationError):
-			create_cr_page(cr.name, root_key, "Another Page", content="nope")
+			merge_change_request(cr.name)
 
 	def test_approve_requires_write_access(self):
 		space = create_test_wiki_space()
@@ -876,6 +1070,90 @@ class TestWikiChangeRequest(FrappeTestCase):
 			with self.assertRaises(frappe.PermissionError):
 				diff_change_request(cr.name)
 			self.assertEqual(list_change_requests(space.name), [])
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_contributor_reads_submitted_change_requests_but_not_drafts(self):
+		space = create_test_wiki_space()
+		submitted = self._cr_with_change(space, "Submitted")
+		submit_change_request(submitted.name)
+		draft = self._cr_with_change(space, "Unfinished")
+
+		frappe.set_user(create_user("cr-space-contributor@example.com", "Wiki User").name)
+		try:
+			self.assertEqual(get_change_request(submitted.name)["name"], submitted.name)
+			self.assertFalse(frappe.has_permission("Wiki Change Request", "read", doc=draft.name))
+			self.assertEqual(
+				[row.name for row in list_open_change_requests(space.name)],
+				[submitted.name],
+			)
+			self.assertFalse(frappe.has_permission("Wiki Change Request", "write", doc=submitted.name))
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_open_change_requests_list_own_draft_with_changed_pages(self):
+		space = create_test_wiki_space()
+		page = create_test_wiki_document(space.root_group, title="Page A")
+		page_key = frappe.get_value("Wiki Document", page.name, "doc_key")
+		draft = self._cr_with_change(space, "Mine")
+		update_cr_page(draft.name, page_key, {"content": "edited"})
+		merged = self._cr_with_change(space, "Merged")
+		frappe.db.set_value("Wiki Change Request", merged.name, "status", "Merged")
+
+		rows = list_open_change_requests(space.name)
+
+		self.assertEqual([row.name for row in rows], [draft.name])
+		self.assertCountEqual(
+			rows[0].changed_doc_keys,
+			[change["doc_key"] for change in diff_change_request(draft.name)],
+		)
+		self.assertIn(page_key, rows[0].changed_doc_keys)
+		self.assertEqual(len(rows[0].changed_doc_keys), 2)
+
+	def test_change_request_review_renders_both_sides(self):
+		space = create_test_wiki_space()
+		edited = create_test_wiki_document(space.root_group, title="Page A", content="Hello world")
+		removed = create_test_wiki_document(space.root_group, title="Page B", content="Going away")
+		edited_key = frappe.get_value("Wiki Document", edited.name, "doc_key")
+		removed_key = frappe.get_value("Wiki Document", removed.name, "doc_key")
+		cr = self._cr_with_change(space, "Rewrite")
+		update_cr_page(cr.name, edited_key, {"content": "Hello **wiki**", "title": "Page A2"})
+		delete_cr_page(cr.name, removed_key)
+
+		review = get_change_request_review(cr.name)
+		pages = {page["doc_key"]: page for page in review["pages"]}
+
+		self.assertEqual(review["author"]["full_name"], "Administrator")
+		self.assertEqual(len(pages), 3)
+		page = pages[edited_key]
+		self.assertEqual((page["base"]["title"], page["head"]["title"]), ("Page A", "Page A2"))
+		self.assertEqual(page["base"]["content"], "Hello world")
+		self.assertIn("<p>Hello world</p>", page["base"]["html"])
+		self.assertIn("<strong>wiki</strong>", page["head"]["html"])
+		self.assertIsNone(pages[removed_key]["head"])
+		self.assertIn("Going away", pages[removed_key]["base"]["html"])
+		added = next(page for page in pages.values() if page["change_type"] == "added")
+		self.assertIsNone(added["base"])
+		self.assertIn("hello", added["head"]["html"])
+
+	def test_change_request_review_refuses_an_outsider(self):
+		space = make_space(roles=[("Wiki Manager", "Read")])
+		cr = self._cr_with_change(space, "Private")
+
+		frappe.set_user(create_user("cr-pages-outsider@example.com", "Wiki User").name)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				get_change_request_review(cr.name)
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_open_change_requests_refuse_an_outsider(self):
+		space = make_space(roles=[("Wiki Manager", "Read")])
+
+		frappe.set_user(create_user("cr-space-outsider@example.com", "Wiki User").name)
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				list_open_change_requests(space.name)
 		finally:
 			frappe.set_user("Administrator")
 
@@ -932,19 +1210,68 @@ class TestWikiChangeRequest(FrappeTestCase):
 			request_changes(cr.name, "   ")
 
 	def test_changes_requested_reopens_editing(self):
-		space = create_test_wiki_space()
-		create_test_wiki_document(space.root_group, title="Page A")
+		space = make_space(roles=[("Wiki Approver", "Read")])
 		cr = self._cr_with_change(space, "CR 11f")
 		root_key = frappe.get_value("Wiki Document", space.root_group, "doc_key")
 		submit_change_request(cr.name)
+		contributor = self._read_level_approver().name
 
-		# Locked while In Review ...
-		with self.assertRaises(frappe.ValidationError):
-			create_cr_page(cr.name, root_key, "Blocked Page", content="no")
+		frappe.set_user(contributor)
+		try:
+			with self.assertRaises(frappe.ValidationError):
+				create_cr_page(cr.name, root_key, "Blocked Page", content="no")
+		finally:
+			frappe.set_user("Administrator")
 
-		# ... and editable again once changes are requested.
 		request_changes(cr.name, "needs work")
-		create_cr_page(cr.name, root_key, "Revised Page", content="ok")
+		frappe.set_user(contributor)
+		try:
+			create_cr_page(cr.name, root_key, "Revised Page", content="ok")
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_review_names_who_requested_changes(self):
+		space = create_test_wiki_space()
+		cr = self._cr_with_change(space, "Named reviewer")
+		self.assertIsNone(get_change_request_review(cr.name)["reviewer"])
+
+		submit_change_request(cr.name)
+		request_changes(cr.name, "needs work")
+
+		self.assertEqual(get_change_request_review(cr.name)["reviewer"]["full_name"], "Administrator")
+
+	def _returned_cr(self, space, author):
+		frappe.set_user(author)
+		try:
+			cr = self._cr_with_change(space, "Returned")
+			submit_change_request(cr.name)
+		finally:
+			frappe.set_user("Administrator")
+		request_changes(cr.name, "needs work")
+		frappe.db.set_value(
+			"Wiki Change Request", cr.name, "modified", add_days(now_datetime(), -1), update_modified=False
+		)
+		return cr
+
+	def test_author_reopens_a_returned_cr_over_a_newer_draft(self):
+		space = create_test_wiki_space()
+		author = create_user("cr-returned-author@example.com", "Wiki User").name
+		returned = self._returned_cr(space, author)
+
+		frappe.set_user(author)
+		try:
+			newer = self._cr_with_change(space, "Newer draft")
+			self.assertEqual(get_editable_change_request(space.name).name, newer.name)
+			self.assertEqual(get_editable_change_request(space.name, returned.name).name, returned.name)
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_reviewer_does_not_reopen_a_returned_cr_by_name(self):
+		space = create_test_wiki_space()
+		author = create_user("cr-returned-owner@example.com", "Wiki User").name
+		returned = self._returned_cr(space, author)
+
+		self.assertIsNone(get_editable_change_request(space.name, returned.name))
 
 	def test_request_changes_requires_write_access(self):
 		space = create_test_wiki_space()
@@ -974,6 +1301,17 @@ class TestWikiChangeRequest(FrappeTestCase):
 		self.assertEqual(cr_doc.reviewed_by, frappe.session.user)
 		self.assertIsNotNone(cr_doc.reviewed_at)
 		self.assertIsNotNone(cr_doc.rejected_at)
+
+	def test_reject_after_changes_were_requested(self):
+		space = create_test_wiki_space()
+		create_test_wiki_document(space.root_group, title="Page A")
+		cr = self._cr_with_change(space, "CR 11h2")
+		submit_change_request(cr.name)
+		request_changes(cr.name, "Please fix")
+
+		reject_change_request(cr.name, "Author went quiet")
+
+		self.assertEqual(frappe.db.get_value("Wiki Change Request", cr.name, "status"), "Rejected")
 
 	def test_reject_requires_comment(self):
 		space = create_test_wiki_space()
@@ -1021,13 +1359,8 @@ class TestWikiChangeRequest(FrappeTestCase):
 		root_key = frappe.get_value("Wiki Document", space.root_group, "doc_key")
 		submit_change_request(cr.name)
 
-		# Locked while In Review ...
-		with self.assertRaises(frappe.ValidationError):
-			create_cr_page(cr.name, root_key, "Blocked", content="no")
-
 		withdraw_change_request(cr.name)
 
-		# ... back to Draft and editable again.
 		self.assertEqual(frappe.db.get_value("Wiki Change Request", cr.name, "status"), "Draft")
 		create_cr_page(cr.name, root_key, "Revised", content="ok")
 
@@ -1321,7 +1654,7 @@ class TestWikiChangeRequest(FrappeTestCase):
 
 		from wiki.frappe_wiki.doctype.wiki_revision.wiki_revision import (
 			create_revision_from_live_tree,
-			get_effective_revision_item_map,
+			get_revision_item_map,
 		)
 
 		main_rev = create_revision_from_live_tree(space.name, message="Initial")
@@ -1336,7 +1669,7 @@ class TestWikiChangeRequest(FrappeTestCase):
 
 		# The CR's effective tree should contain the desk-edited content
 		page_key = frappe.db.get_value("Wiki Document", page.name, "doc_key")
-		effective = get_effective_revision_item_map(cr.head_revision)
+		effective = get_revision_item_map(cr.head_revision)
 		item = effective.get(page_key)
 		self.assertIsNotNone(item)
 		content_blob = item.get("content_blob")
@@ -1863,11 +2196,8 @@ class TestWikiChangeRequest(FrappeTestCase):
 		# The reconciliation step should have fixed page_a's sort_order
 		page_a.reload()
 		actual = page_a.sort_order
-		expected = frappe.get_value(
-			"Wiki Revision Item",
-			{"revision": frappe.get_value("Wiki Space", space.name, "main_revision"), "doc_key": page_a_key},
-			"order_index",
-		)
+		main_revision = frappe.get_value("Wiki Space", space.name, "main_revision")
+		expected = get_revision_item_map(main_revision)[page_a_key]["order_index"]
 		self.assertEqual(
 			actual,
 			expected,
@@ -1976,6 +2306,74 @@ class TestWikiChangeRequest(FrappeTestCase):
 
 		page.reload()
 		self.assertEqual(page.content, "cr-change")
+
+	def _resolved_conflict_merge(self, resolution):
+		"""A change request edits `page` and `clean`, and main edits `page` before the merge."""
+		space = create_test_wiki_space()
+		page = create_test_wiki_document(space.root_group, title="Contested", content="v1")
+		clean = create_test_wiki_document(space.root_group, title="Clean", content="clean-v1")
+		page_key = frappe.get_value("Wiki Document", page.name, "doc_key")
+		clean_key = frappe.get_value("Wiki Document", clean.name, "doc_key")
+
+		cr = create_change_request(space.name, "Conflicting edit")
+		update_cr_page(cr.name, page_key, {"title": "Contested by CR", "content": "cr-change"})
+		update_cr_page(cr.name, clean_key, {"content": "clean-v2"})
+
+		page.content = "main-change"
+		page.save()
+		new_main = create_revision_from_live_tree(space.name, message="main update")
+		frappe.db.set_value("Wiki Space", space.name, "main_revision", new_main.name)
+
+		with self.assertRaises(frappe.ValidationError):
+			_approve_and_merge(cr.name)
+		resolve_merge_conflict(get_merge_conflicts(cr.name)[0]["name"], resolution)
+		retry_merge_after_resolution(cr.name)
+		return cr, page_key, clean_key
+
+	def test_merged_diff_leaves_out_changes_dropped_by_keep_main(self):
+		cr, page_key, clean_key = self._resolved_conflict_merge("ours")
+
+		self.assertEqual([c["doc_key"] for c in diff_change_request(cr.name)], [clean_key])
+		review = get_change_request_review(cr.name)
+		self.assertEqual([p["doc_key"] for p in review["pages"]], [clean_key])
+		self.assertEqual(review["pages"][0]["head"]["content"], "clean-v2")
+
+		dropped = diff_change_request(cr.name, scope="page", doc_key=page_key)
+		self.assertEqual(dropped["base"]["content"], "main-change")
+		self.assertEqual(dropped["head"]["content"], "main-change")
+
+	def test_merged_diff_runs_from_main_when_the_change_request_wins(self):
+		cr, page_key, clean_key = self._resolved_conflict_merge("theirs")
+
+		pages = {p["doc_key"]: p for p in get_change_request_review(cr.name)["pages"]}
+		self.assertEqual(set(pages), {page_key, clean_key})
+		self.assertEqual(pages[page_key]["base"]["content"], "main-change")
+		self.assertEqual(pages[page_key]["head"]["content"], "cr-change")
+		self.assertEqual(pages[page_key]["head"]["title"], "Contested by CR")
+
+	def test_merged_diff_of_a_merge_parented_on_the_change_request_base(self):
+		"""Merges used to record the change request's base as parent, even when main had moved on."""
+		cr, _page_key, clean_key = self._resolved_conflict_merge("ours")
+
+		merged = frappe.get_doc("Wiki Change Request", cr.name)
+		merged_items = get_revision_item_map(merged.merge_revision)
+		frappe.db.delete("Wiki Revision", merged.merge_revision)
+		old_shape = create_revision(merged.wiki_space, merged_items, change_request=cr.name, is_merge=1)
+		frappe.db.set_value("Wiki Revision", old_shape.name, "parent_revision", merged.base_revision)
+		frappe.db.set_value("Wiki Change Request", cr.name, "merge_revision", old_shape.name)
+
+		self.assertEqual([c["doc_key"] for c in diff_change_request(cr.name)], [clean_key])
+
+	def test_merged_diff_without_a_merge_revision_shows_the_change_request(self):
+		space = create_test_wiki_space()
+		page = create_test_wiki_document(space.root_group, title="Mine", content="v1")
+		page_key = frappe.get_value("Wiki Document", page.name, "doc_key")
+		cr = create_change_request(space.name, "Very old merge")
+		update_cr_page(cr.name, page_key, {"content": "v2"})
+		_approve_and_merge(cr.name)
+		frappe.db.set_value("Wiki Change Request", cr.name, "merge_revision", None)
+
+		self.assertEqual([c["doc_key"] for c in diff_change_request(cr.name)], [page_key])
 
 	def test_route_tracked_through_cr_and_applied_on_merge(self):
 		"""Route changes through a CR should be applied to the Wiki Document on merge."""
@@ -2152,6 +2550,65 @@ class TestWikiChangeRequest(FrappeTestCase):
 		child_key = result["temp_key_map"]["tmp-child"]
 		child_page = get_cr_page(cr.name, child_key)
 		self.assertEqual(child_page["parent_key"], parent_key)
+
+	def test_apply_cr_operations_rejects_create_without_a_real_parent(self):
+		space = create_test_wiki_space()
+		cr = create_change_request(space.name, "Batch CR parentless")
+
+		for parent_key in (None, "", "no-such-key"):
+			with self.subTest(parent_key=parent_key), self.assertRaises(frappe.ValidationError):
+				apply_cr_operations(
+					cr.name,
+					operations=[
+						{"type": "create_node", "temp_key": "t", "parent_key": parent_key, "title": "Orphan"}
+					],
+				)
+		with self.assertRaises(frappe.ValidationError):
+			create_cr_page(cr.name, parent_key="", title="Orphan")
+
+		titles = {it.get("title") for it in get_revision_item_map(cr.reload().head_revision).values()}
+		self.assertNotIn("Orphan", titles)
+
+	def test_apply_cr_operations_rejects_move_that_detaches_a_node(self):
+		space = create_test_wiki_space()
+		group = create_test_wiki_document(space.root_group, title="Group", is_group=1)
+		child = create_test_wiki_document(group.name, title="Child")
+		cr = create_change_request(space.name, "Batch CR move parentless")
+		group_key = frappe.get_value("Wiki Document", group.name, "doc_key")
+		child_key = frappe.get_value("Wiki Document", child.name, "doc_key")
+
+		for target in (None, "no-such-key", group_key, child_key):
+			with self.subTest(target=target), self.assertRaises(frappe.ValidationError):
+				apply_cr_operations(
+					cr.name,
+					operations=[{"type": "move_node", "doc_key": group_key, "target_parent_key": target}],
+				)
+		with self.assertRaises(frappe.ValidationError):
+			move_cr_page(cr.name, group_key, new_parent_key="")
+
+		root_key = frappe.get_value("Wiki Document", space.root_group, "doc_key")
+		self.assertEqual(get_cr_page(cr.name, group_key)["parent_key"], root_key)
+
+	def test_apply_cr_operations_accepts_tree_root_after_root_key_drift(self):
+		space = create_test_wiki_space()
+		create_test_wiki_document(space.root_group, title="Page A")
+		cr = create_change_request(space.name, "Batch CR root drift")
+		frappe.db.set_value(
+			"Wiki Document", space.root_group, "doc_key", "drifted000000", update_modified=False
+		)
+
+		result = apply_cr_operations(
+			cr.name,
+			operations=[
+				{
+					"type": "create_node",
+					"temp_key": "t",
+					"parent_key": get_cr_tree(cr.name)["root_group"],
+					"title": "Top",
+				}
+			],
+		)
+		self.assertTrue(result["ok"])
 
 	def test_apply_cr_operations_update_node_keeps_route(self):
 		"""The author owns the URL once the page exists — a rename must not move it."""
@@ -3029,6 +3486,26 @@ def create_test_wiki_document(parent, title="Test Page", content="Content", is_g
 	return make_document(parent=parent, title=title, content=content, is_group=is_group)
 
 
+def assert_nested_set_follows_parents(test, root_group: str, expected_size: int):
+	"""lft/rgt agree with parent links, have no gaps, and old_parent matches the parent."""
+	root_lft, root_rgt = frappe.db.get_value("Wiki Document", root_group, ["lft", "rgt"])
+	docs = frappe.get_all(
+		"Wiki Document",
+		filters={"lft": (">=", root_lft), "rgt": ("<=", root_rgt)},
+		fields=["name", "parent_wiki_document", "old_parent", "lft", "rgt"],
+	)
+	by_name = {doc.name: doc for doc in docs}
+	test.assertEqual(len(docs), expected_size)
+	test.assertEqual(root_rgt - root_lft + 1, 2 * expected_size)
+	test.assertEqual(len({doc.lft for doc in docs} | {doc.rgt for doc in docs}), 2 * expected_size)
+	for doc in docs:
+		test.assertEqual(doc.old_parent or "", doc.parent_wiki_document or "")
+		if doc.name == root_group:
+			continue
+		parent = by_name[doc.parent_wiki_document]
+		test.assertTrue(parent.lft < doc.lft < doc.rgt < parent.rgt, doc.name)
+
+
 def get_revision_item(revision, doc_key):
 	return frappe.get_doc(
 		"Wiki Revision Item",
@@ -3120,3 +3597,95 @@ class TestDeferredRevisionSync(WikiFixtureMixin, FrappeTestCase):
 
 		self.assertEqual(self.space_revisions(), before + 1, "the commit should take exactly one snapshot")
 		self.assertFalse(_pending_revision_spaces())
+
+
+class TestConcurrentStructuralMerge(WikiFixtureMixin, FrappeTestCase):
+	def setUp(self):
+		if frappe.db.db_type == "sqlite":
+			# SQLite fails a write from a stale snapshot outright, so the merge never renumbers from old rows.
+			self.skipTest("SQLite has no row locks to wait on")
+		super().setUp()
+
+	def commit_from_another_connection(self, *statements):
+		"""Commit writes the way a request that got the lock first would, after this test's snapshot."""
+		from frappe.database import get_db
+
+		conf = frappe.conf
+		other = get_db(
+			socket=conf.db_socket,
+			host=conf.db_host,
+			port=conf.db_port,
+			user=conf.db_user or conf.db_name,
+			password=conf.db_password,
+			cur_db_name=conf.db_name,
+		)
+		other.connect()
+		try:
+			for query, *values in statements:
+				other.sql(query, values)
+			other.commit()
+		finally:
+			other.close()
+
+	def test_merge_that_waited_on_the_space_lock_asks_to_try_again(self):
+		space = self.wiki.space(pages=[{"title": "Page"}])
+		cr = create_change_request(space.name, "Add a page")
+		root_key = frappe.db.get_value("Wiki Document", space.root_group, "doc_key")
+		create_cr_page(cr.name, root_key, "New", content="new")
+		frappe.db.set_value("Wiki Change Request", cr.name, "status", "Approved")
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+		head = frappe.db.get_value("Wiki Change Request", cr.name, "head_revision")
+		self.commit_from_another_connection(
+			("update `tabWiki Space` set main_revision = %s where name = %s", head, space.name),
+		)
+
+		with self.assertRaises(frappe.TimestampMismatchError):
+			merge_change_request(cr.name)
+
+	def test_write_that_waited_on_the_change_request_lock_asks_to_try_again(self):
+		space = self.wiki.space(pages=[{"title": "Page"}])
+		cr = create_change_request(space.name, "Add a page")
+		root_key = frappe.db.get_value("Wiki Document", space.root_group, "doc_key")
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+		frappe.db.get_value("Wiki Change Request", cr.name, "operation_version")
+		self.commit_from_another_connection(
+			(
+				"update `tabWiki Change Request` set operation_version = operation_version + 1 where name = %s",
+				cr.name,
+			),
+		)
+
+		with self.assertRaises(frappe.TimestampMismatchError):
+			apply_cr_operations(
+				cr.name,
+				operations=[
+					{"type": "create_node", "temp_key": "tmp-1", "parent_key": root_key, "title": "New"}
+				],
+			)
+
+	def test_merge_that_waited_on_the_tree_lock_renumbers_from_current_rows(self):
+		"""A merge that waits on the tree lock still holds the snapshot from before it waited,
+		so a plain read misses the shift the merge ahead of it committed."""
+		earlier = self.wiki.space(pages=[{"title": "Earlier"}])
+		later = self.wiki.space(pages=[{"title": "Later"}])
+		cr = create_change_request(later.name, "Add pages")
+		root_key = frappe.db.get_value("Wiki Document", later.root_group, "doc_key")
+		for title in ("New A", "New B"):
+			create_cr_page(cr.name, root_key, title, content="new")
+		frappe.db.set_value("Wiki Change Request", cr.name, "status", "Approved")
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+		earlier_rgt = frappe.db.get_value("Wiki Document", earlier.root_group, "rgt")
+		# What a merge adding five pages to the earlier space does to every space after it.
+		self.commit_from_another_connection(
+			("update `tabWiki Document` set lft = lft + 10 where lft > %s", earlier_rgt),
+			("update `tabWiki Document` set rgt = rgt + 10 where rgt >= %s", earlier_rgt),
+		)
+
+		merge_change_request(cr.name)
+		# Ends the stale snapshot, so the check below reads what the merge left.
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+
+		assert_nested_set_follows_parents(self, later.root_group, expected_size=4)

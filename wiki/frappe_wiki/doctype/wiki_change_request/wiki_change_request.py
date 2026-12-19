@@ -3,30 +3,47 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Any
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import now_datetime
+from frappe.utils import cint, now_datetime
 from frappe.website.utils import cleanup_page_name
 
-from wiki.api.wiki_space import flush_pending_revision_syncs, lock_wiki_space
-from wiki.frappe_wiki.doctype.wiki_document.wiki_document import sanitize_route, validate_external_url
+from wiki.api.wiki_space import (
+	_get_wiki_space_for_document,
+	flush_pending_revision_syncs,
+	lock_wiki_space,
+)
+from wiki.frappe_wiki.doctype.wiki_document.wiki_document import (
+	lock_wiki_tree,
+	rebuild_space_nested_set,
+	resolve_wiki_links,
+	sanitize_route,
+	validate_external_url,
+)
 from wiki.frappe_wiki.doctype.wiki_revision.wiki_revision import (
 	build_tree_order,
+	changed_doc_keys,
+	content_hash,
 	create_overlay_revision,
+	create_revision,
 	create_revision_from_live_tree,
 	ensure_overlay_item,
 	ensure_revision_hashes,
-	get_effective_revision_item_map,
+	get_blob_content_and_hash,
 	get_or_create_content_blob,
+	get_revision_item,
 	get_revision_item_map,
 	mark_hashes_stale,
 	recompute_revision_hashes,
 )
 from wiki.telemetry import capture
+from wiki.utils import see_latest_rows_after_lock_wait
+from wiki.wiki.markdown import render_markdown
 
 
 class WikiChangeRequest(Document):
@@ -38,6 +55,7 @@ class WikiChangeRequest(Document):
 	if TYPE_CHECKING:
 		from frappe.types import DF
 
+		applied_op_ids: DF.JSON | None
 		archived_at: DF.Datetime | None
 		base_revision: DF.Link
 		description: DF.SmallText | None
@@ -54,6 +72,7 @@ class WikiChangeRequest(Document):
 		status: DF.Literal[
 			"Draft", "In Review", "Changes Requested", "Approved", "Rejected", "Merged", "Archived"
 		]
+		structure_version: DF.Int
 		title: DF.Data
 		wiki_space: DF.Link
 	# end: auto-generated types
@@ -102,6 +121,7 @@ def _assert_space_accepts_contributions(wiki_space: str, user: str | None = None
 
 # Statuses in which the CR head revision may still be mutated by its author.
 _EDITABLE_STATUSES = {"Draft", "Changes Requested"}
+_REVIEW_STATUSES = {"In Review", "Approved"}
 
 
 def _assert_status(cr: Document, allowed: set[str]) -> None:
@@ -113,18 +133,34 @@ def _assert_status(cr: Document, allowed: set[str]) -> None:
 		)
 
 
+def can_edit_in_review(cr: Document, user: str | None = None) -> bool:
+	"""Whether the user may change an `In Review` or `Approved` CR without pulling it back.
+
+	The author can, and so can anyone who could merge it.
+	"""
+	user = user or frappe.session.user
+	return cr.status in _REVIEW_STATUSES and (cr.owner == user or _can_merge(cr.wiki_space, user))
+
+
 def _assert_editable(cr: Document) -> None:
 	"""Block any head-revision mutation once the CR has left an editable state.
 
-	A CR is only editable while it is a `Draft` or has `Changes Requested`.
-	Once it is `In Review` / `Approved` / `Merged` / `Rejected` the content is
-	frozen so a reviewer never sees a moving target.
+	Any contributor may edit a `Draft` or `Changes Requested` CR. An `In Review`
+	or `Approved` CR stays open to its author and to users who can merge it,
+	and an edit sends an `Approved` CR back to `In Review`, so an approval only
+	ever covers the content it saw. `Merged` / `Rejected` / `Archived` are frozen.
 	"""
-	if cr.status not in _EDITABLE_STATUSES:
+	if cr.status in _EDITABLE_STATUSES:
+		return
+	if not can_edit_in_review(cr):
 		frappe.throw(
 			_("This change request is {0} and is locked for editing.").format(cr.status),
 			frappe.ValidationError,
 		)
+	if cr.status == "Approved":
+		cr.db_set("status", "In Review", update_modified=False)
+		frappe.db.delete("Wiki Merge Conflict", {"change_request": cr.name})
+		cr.add_comment("Comment", _("Edited after approval. Back in review."))
 
 
 def _notify_cr_owner(cr: Document, subject: str) -> None:
@@ -188,6 +224,21 @@ def _bump_operation_version(cr: Document) -> int:
 	return new_version
 
 
+CLIENT_DOC_KEY_PATTERN = re.compile(r"\A[a-zA-Z0-9]{12,32}\Z")
+STRUCTURE_OPERATIONS = {"create_node", "delete_node", "restore_node", "move_node", "reorder_children"}
+MAX_APPLIED_OP_IDS = 200
+MAX_OP_ID_LENGTH = 64
+
+
+def _bump_structure_version(cr: Document) -> int:
+	"""Count one change to the tree. The caller holds the row lock, and only a locked read is fresh after waiting on it."""
+	current = frappe.db.get_value("Wiki Change Request", cr.name, "structure_version", for_update=True)
+	new_version = int(current or 0) + 1
+	frappe.db.set_value("Wiki Change Request", cr.name, "structure_version", new_version)
+	cr.structure_version = new_version
+	return new_version
+
+
 def _lock_and_load_cr(name: str) -> Document:
 	"""Load a Change Request and acquire a row-level lock on `operation_version`.
 
@@ -199,6 +250,7 @@ def _lock_and_load_cr(name: str) -> Document:
 	— leaving the counter advanced by 1 instead of 2 and merging two
 	clients' state against the same base.
 	"""
+	see_latest_rows_after_lock_wait()
 	locked = frappe.db.get_value("Wiki Change Request", name, "operation_version", for_update=True)
 	cr = frappe.get_doc("Wiki Change Request", name)
 	# Keep the in-memory view consistent with the locked DB value so
@@ -247,39 +299,7 @@ def _serialize_cr_item(cr: Document, doc_key: str, include_content: bool = False
 	Mirrors the shape of `get_cr_page` so the frontend can merge batch responses
 	into the same store slots it already populates from individual reads.
 	"""
-	_item_fields = [
-		"doc_key",
-		"title",
-		"slug",
-		"route",
-		"is_group",
-		"is_tab",
-		"tab_icon",
-		"is_published",
-		"is_external_link",
-		"external_url",
-		"parent_key",
-		"order_index",
-		"content_blob",
-		"is_deleted",
-	]
-	item = frappe.db.get_value(
-		"Wiki Revision Item",
-		{"revision": cr.head_revision, "doc_key": doc_key},
-		_item_fields,
-		as_dict=True,
-	)
-	if not item:
-		rev_info = frappe.db.get_value(
-			"Wiki Revision", cr.head_revision, ["is_overlay", "parent_revision"], as_dict=True
-		)
-		if rev_info and rev_info.is_overlay and rev_info.parent_revision:
-			item = frappe.db.get_value(
-				"Wiki Revision Item",
-				{"revision": rev_info.parent_revision, "doc_key": doc_key},
-				_item_fields,
-				as_dict=True,
-			)
+	item = get_revision_item(cr.head_revision, doc_key)
 	if not item or item.get("is_deleted"):
 		return None
 
@@ -299,10 +319,7 @@ def _serialize_cr_item(cr: Document, doc_key: str, include_content: bool = False
 		"document_name": frappe.db.get_value("Wiki Document", {"doc_key": doc_key}, "name") or None,
 	}
 	if include_content:
-		content = ""
-		if item.get("content_blob"):
-			content = frappe.get_value("Wiki Content Blob", item.get("content_blob"), "content") or ""
-		payload["content"] = content
+		payload["content"], payload["content_hash"] = get_blob_content_and_hash(item.get("content_blob"))
 	return payload
 
 
@@ -323,6 +340,23 @@ def _assert_valid_tab(cr: Document, *, parent_key: str | None, is_group: bool) -
 		frappe.throw(_("Only a group can be marked as a tab."))
 	if parent_key != _cr_root_doc_key(cr):
 		frappe.throw(_("Only a top-level group can be marked as a tab. Nested tabs are not supported."))
+
+
+def _assert_valid_parent(
+	cr: Document, item_map: dict[str, dict[str, Any]], parent_key: str | None, doc_key: str | None = None
+) -> None:
+	"""Keep every node reachable from the space root, or the editing tree loses it."""
+	if not parent_key:
+		frappe.throw(_("A parent is required. Use root_group from get_cr_tree for a top-level page."))
+	if parent_key not in item_map and parent_key != _cr_root_doc_key(cr):
+		frappe.throw(_("Parent {0} does not exist in this change request.").format(frappe.bold(parent_key)))
+
+	ancestor, seen = parent_key, set()
+	while ancestor and ancestor not in seen:
+		if ancestor == doc_key:
+			frappe.throw(_("A page cannot be moved under itself or one of its children."))
+		seen.add(ancestor)
+		ancestor = (item_map.get(ancestor) or {}).get("parent_key")
 
 
 def _assert_can_manage_tabs(cr: Document) -> None:
@@ -351,9 +385,11 @@ def _create_cr_item(
 	route: str | None = None,
 	is_tab: bool = False,
 	tab_icon: str | None = None,
+	doc_key: str | None = None,
 ) -> str:
 	head_revision = cr.head_revision
-	item_map = get_effective_revision_item_map(head_revision)
+	item_map = get_revision_item_map(head_revision)
+	_assert_valid_parent(cr, item_map, parent_key)
 	max_order = max(
 		[it.get("order_index") or 0 for it in item_map.values() if it.get("parent_key") == parent_key] or [0]
 	)
@@ -365,7 +401,7 @@ def _create_cr_item(
 
 	item = frappe.new_doc("Wiki Revision Item")
 	item.revision = head_revision
-	item.doc_key = frappe.generate_hash(length=12)
+	item.doc_key = doc_key or frappe.generate_hash(length=12)
 	item.title = title
 	item.slug = slug or cleanup_page_name(title)
 	item.is_group = 1 if is_group else 0
@@ -447,7 +483,7 @@ def _set_cr_item_deleted(cr: Document, doc_key: str, is_deleted: bool) -> list[s
 	item.save(ignore_permissions=True)
 
 	affected = [doc_key]
-	effective_items = get_effective_revision_item_map(cr.head_revision)
+	effective_items = get_revision_item_map(cr.head_revision)
 	children: dict[str | None, list[str]] = {}
 	for key, item_data in effective_items.items():
 		children.setdefault(item_data.get("parent_key"), []).append(key)
@@ -479,6 +515,7 @@ def _move_cr_item(
 		frappe.throw(_("Document not found in change request"))
 
 	item = frappe.get_doc("Wiki Revision Item", item_name)
+	_assert_valid_parent(cr, get_revision_item_map(cr.head_revision), parent_key, doc_key)
 	if item.is_tab and parent_key != _cr_root_doc_key(cr):
 		frappe.throw(_("A tab must stay at the top level. Remove the tab flag first to move it."))
 
@@ -545,15 +582,40 @@ def get_or_create_draft_change_request(wiki_space: str, title: str | None = None
 	flush_pending_revision_syncs()
 
 	cr = _find_existing_draft(wiki_space)
-	if cr:
-		if _is_stale_empty_draft(cr, wiki_space):
+	if cr and _is_outdated(cr):
+		frappe.db.set_value("Wiki Change Request", cr.name, "outdated", 1)
+		if not has_revision_changes(cr.base_revision, cr.head_revision):
 			_archive_stale_draft(cr)
-		else:
-			return cr.as_dict()
+			cr = None
+	if cr:
+		return cr.as_dict()
 
 	space = frappe.get_doc("Wiki Space", wiki_space)
 	default_title = title or f"Draft Changes - {space.space_name}"
 	return create_change_request(wiki_space, default_title).as_dict()
+
+
+def get_editable_change_request(wiki_space: str, change_request: str | None = None) -> dict[str, Any] | None:
+	"""The user's Draft or Changes Requested change request in the space, without writing anything.
+
+	`change_request` names one the user is editing: In Review, Approved, or their own sent back
+	with Changes Requested. It wins when they may still edit it. A stale empty draft is skipped
+	rather than archived, so the user lands in read mode.
+	"""
+	if change_request and frappe.db.exists("Wiki Change Request", change_request):
+		cr = frappe.get_doc("Wiki Change Request", change_request)
+		is_own_returned = cr.status == "Changes Requested" and cr.owner == frappe.session.user
+		if (
+			cr.wiki_space == wiki_space
+			and (is_own_returned or can_edit_in_review(cr))
+			and cr.has_permission("write")
+		):
+			return cr.as_dict()
+
+	cr = _find_existing_draft(wiki_space)
+	if not cr or _is_stale_empty_draft(cr):
+		return None
+	return cr.as_dict()
 
 
 def _find_existing_draft(wiki_space: str) -> Document | None:
@@ -584,13 +646,13 @@ def _find_existing_draft(wiki_space: str) -> Document | None:
 	return cr
 
 
-def _is_stale_empty_draft(cr: Document, wiki_space: str) -> bool:
-	"""True if the draft is outdated AND has no changes."""
-	main_revision = frappe.get_value("Wiki Space", wiki_space, "main_revision")
-	if not main_revision or not cr.base_revision or cr.base_revision == main_revision:
-		return False
-	frappe.db.set_value("Wiki Change Request", cr.name, "outdated", 1)
-	return not has_revision_changes(cr.base_revision, cr.head_revision)
+def _is_outdated(cr: Document) -> bool:
+	main_revision = frappe.get_value("Wiki Space", cr.wiki_space, "main_revision")
+	return bool(main_revision and cr.base_revision and cr.base_revision != main_revision)
+
+
+def _is_stale_empty_draft(cr: Document) -> bool:
+	return _is_outdated(cr) and not has_revision_changes(cr.base_revision, cr.head_revision)
 
 
 def _archive_stale_draft(cr: Document) -> None:
@@ -630,6 +692,61 @@ def list_change_requests(wiki_space: str, status: str | None = None) -> list[dic
 	)
 
 
+_SUBMITTED_STATUSES = ("In Review", "Changes Requested", "Approved")
+
+
+@frappe.whitelist(methods=["GET"])
+def list_open_change_requests(wiki_space: str) -> list[dict[str, Any]]:
+	"""Everyone's submitted change requests in the space plus the user's own draft, with the pages each changes.
+
+	Other users' drafts stay out: a draft is unfinished work.
+	"""
+	from wiki.permissions import can_read_space
+
+	if not can_read_space(wiki_space):
+		frappe.throw(_("You do not have access to this wiki space."), frappe.PermissionError)
+
+	fields = ["name", "title", "status", "owner", "modified", "base_revision", "head_revision"]
+	rows = frappe.get_list(
+		"Wiki Change Request",
+		filters={"wiki_space": wiki_space, "status": ("in", _SUBMITTED_STATUSES)},
+		fields=fields,
+	)
+	draft = get_editable_change_request(wiki_space)
+	if draft and draft.status == "Draft":
+		rows.append(frappe._dict({field: draft.get(field) for field in fields}))
+
+	users = user_cards({row.owner for row in rows})
+	for row in rows:
+		changes = _diff_revision_items(
+			get_revision_item_map(row.pop("base_revision")),
+			get_revision_item_map(row.pop("head_revision")),
+		)
+		row.changed_doc_keys = [change["doc_key"] for change in changes]
+		row.owner_name = users[row.owner]["full_name"]
+		row.owner_image = users[row.owner]["image"]
+	return sorted(rows, key=lambda row: row.modified, reverse=True)
+
+
+def user_cards(users: set[str]) -> dict[str, dict[str, str | None]]:
+	"""Name and image for each user, falling back to the user ID for one that is gone."""
+	found = {
+		user.name: user
+		for user in frappe.get_all(
+			"User",
+			filters={"name": ("in", list(users))},
+			fields=["name", "full_name", "user_image"],
+		)
+	}
+	return {
+		user: {
+			"full_name": (found.get(user) or {}).get("full_name") or user,
+			"image": (found.get(user) or {}).get("user_image"),
+		}
+		for user in users
+	}
+
+
 @frappe.whitelist()
 def update_change_request(name: str, title: str | None = None, description: str | None = None) -> None:
 	cr = frappe.get_doc("Wiki Change Request", name)
@@ -658,10 +775,15 @@ def get_cr_tree(name: str) -> dict[str, Any]:
 	root_group = frappe.db.get_value("Wiki Space", cr.wiki_space, "root_group")
 	operation_version = int(cr.operation_version or 0)
 	if not root_group:
-		return {"children": [], "root_group": None, "operation_version": operation_version}
+		return {
+			"children": [],
+			"root_group": None,
+			"operation_version": operation_version,
+			"structure_version": int(cr.structure_version or 0),
+		}
 
 	root_key = frappe.get_value("Wiki Document", root_group, "doc_key")
-	effective_items = get_effective_revision_item_map(cr.head_revision)
+	effective_items = get_revision_item_map(cr.head_revision)
 
 	base_items = get_revision_item_map(cr.base_revision) if cr.base_revision else {}
 
@@ -749,6 +871,7 @@ def get_cr_tree(name: str) -> dict[str, Any]:
 		"children": children,
 		"root_group": root_key,
 		"operation_version": operation_version,
+		"structure_version": int(cr.structure_version or 0),
 	}
 
 
@@ -757,46 +880,11 @@ def get_cr_page(name: str, doc_key: str) -> dict[str, Any]:
 	cr = frappe.get_doc("Wiki Change Request", name)
 	cr.check_permission("read")
 
-	_item_fields = [
-		"doc_key",
-		"title",
-		"slug",
-		"route",
-		"is_group",
-		"is_tab",
-		"tab_icon",
-		"is_published",
-		"is_external_link",
-		"external_url",
-		"parent_key",
-		"order_index",
-		"content_blob",
-		"is_deleted",
-	]
-	item = frappe.db.get_value(
-		"Wiki Revision Item",
-		{"revision": cr.head_revision, "doc_key": doc_key},
-		_item_fields,
-		as_dict=True,
-	)
-	# For overlay revisions, fall back to base if item isn't in the overlay
-	if not item:
-		rev_info = frappe.db.get_value(
-			"Wiki Revision", cr.head_revision, ["is_overlay", "parent_revision"], as_dict=True
-		)
-		if rev_info and rev_info.is_overlay and rev_info.parent_revision:
-			item = frappe.db.get_value(
-				"Wiki Revision Item",
-				{"revision": rev_info.parent_revision, "doc_key": doc_key},
-				_item_fields,
-				as_dict=True,
-			)
+	item = get_revision_item(cr.head_revision, doc_key)
 	if not item or item.get("is_deleted"):
 		frappe.throw(_("Document not found in change request"))
 
-	content = ""
-	if item.get("content_blob"):
-		content = frappe.get_value("Wiki Content Blob", item.get("content_blob"), "content") or ""
+	content, hash_value = get_blob_content_and_hash(item.get("content_blob"))
 
 	doc_name = frappe.db.get_value("Wiki Document", {"doc_key": doc_key}, "name")
 	return {
@@ -814,6 +902,7 @@ def get_cr_page(name: str, doc_key: str) -> dict[str, Any]:
 		"order_index": item.get("order_index"),
 		"document_name": doc_name or None,
 		"content": content,
+		"content_hash": hash_value,
 	}
 
 
@@ -883,7 +972,7 @@ def check_route_available(
 	if cr_name:
 		cr = frappe.get_doc("Wiki Change Request", cr_name)
 		cr.check_permission("read")
-		for doc_key, item in get_effective_revision_item_map(cr.head_revision).items():
+		for doc_key, item in get_revision_item_map(cr.head_revision).items():
 			if doc_key == exclude_doc_key or item.get("is_deleted") or item.get("is_group"):
 				continue
 			if (item.get("route") or "") == sanitized:
@@ -929,6 +1018,7 @@ def create_cr_page(
 	mark_hashes_stale(cr.head_revision)
 	touch_change_request(cr.name)
 	_bump_operation_version(cr)
+	_bump_structure_version(cr)
 	return new_key
 
 
@@ -952,6 +1042,7 @@ def move_cr_page(name: str, doc_key: str, new_parent_key: str, new_order_index: 
 	mark_hashes_stale(cr.head_revision)
 	touch_change_request(cr.name)
 	_bump_operation_version(cr)
+	_bump_structure_version(cr)
 
 
 @frappe.whitelist()
@@ -963,6 +1054,7 @@ def reorder_cr_children(name: str, parent_key: str, ordered_doc_keys: list[str])
 	mark_hashes_stale(cr.head_revision)
 	touch_change_request(cr.name)
 	_bump_operation_version(cr)
+	_bump_structure_version(cr)
 
 
 @frappe.whitelist()
@@ -974,6 +1066,7 @@ def delete_cr_page(name: str, doc_key: str) -> None:
 	mark_hashes_stale(cr.head_revision)
 	touch_change_request(cr.name)
 	_bump_operation_version(cr)
+	_bump_structure_version(cr)
 
 
 @frappe.whitelist()
@@ -986,9 +1079,22 @@ def restore_cr_page(name: str, doc_key: str) -> None:
 	mark_hashes_stale(cr.head_revision)
 	touch_change_request(cr.name)
 	_bump_operation_version(cr)
+	_bump_structure_version(cr)
 
 
 # --- Batch operation endpoint -------------------------------------------------------
+
+
+def _is_retried_create(cr: Document, doc_key: Any) -> bool:
+	"""Check a key the client chose, and whether this change request already created it."""
+	if not isinstance(doc_key, str) or not CLIENT_DOC_KEY_PATTERN.match(doc_key):
+		frappe.throw(_("doc_key must be 12 to 32 letters and digits"))
+	# A merge finds a page by doc_key across all spaces, so reusing a key would overwrite that page.
+	if frappe.db.exists("Wiki Document", {"doc_key": doc_key}) or get_revision_item(
+		cr.base_revision, doc_key
+	):
+		frappe.throw(_("This doc_key is already in use"))
+	return bool(frappe.db.exists("Wiki Revision Item", {"revision": cr.head_revision, "doc_key": doc_key}))
 
 
 def _resolve_temp_key(key: str | None, temp_key_map: dict[str, str]) -> str | None:
@@ -1010,13 +1116,19 @@ def _apply_operation(
 
 	if op_type == "create_node":
 		temp_key = op.get("temp_key")
-		if not temp_key:
-			frappe.throw(_("create_node operation requires temp_key"))
+		doc_key = op.get("doc_key")
+		if not (temp_key or doc_key):
+			frappe.throw(_("create_node operation requires doc_key or temp_key"))
 		title = op.get("title")
 		if title is None:
 			frappe.throw(_("create_node operation requires title"))
+		if doc_key and _is_retried_create(cr, doc_key):
+			affected_doc_keys.add(doc_key)
+			content_doc_keys.add(doc_key)
+			return
 		new_key = _create_cr_item(
 			cr,
+			doc_key=doc_key,
 			parent_key=_resolve_temp_key(op.get("parent_key"), temp_key_map),
 			title=title,
 			slug=op.get("slug"),
@@ -1030,7 +1142,8 @@ def _apply_operation(
 			is_tab=bool(op.get("is_tab")),
 			tab_icon=op.get("tab_icon"),
 		)
-		temp_key_map[temp_key] = new_key
+		if temp_key:
+			temp_key_map[temp_key] = new_key
 		affected_doc_keys.add(new_key)
 		if op.get("content") is not None:
 			content_doc_keys.add(new_key)
@@ -1099,12 +1212,16 @@ def apply_cr_operations(
 	name: str,
 	base_version: int | str | None = None,
 	operations: list[dict[str, Any]] | str | None = None,
+	base_structure_version: int | str | None = None,
 ) -> dict[str, Any]:
 	"""Apply an ordered batch of operations to a Change Request head revision.
 
 	The whole batch lives inside Frappe's request transaction, so any failure rolls
 	back every preceding operation. Temp keys created in earlier operations are
 	resolved for later operations in the same batch via `temp_key_map`.
+
+	`base_version` guards the whole draft. `base_structure_version` guards the tree,
+	and `base_content_hash` on an `update_content` op guards that page.
 	"""
 	if isinstance(operations, str):
 		operations = frappe.parse_json(operations)
@@ -1136,10 +1253,17 @@ def apply_cr_operations(
 				"message": _("This draft has changed elsewhere. Reload latest."),
 			}
 
+	_assert_snapshot_is_current(cr)
+	applied_op_ids = frappe.parse_json(cr.applied_op_ids) or []
+	replayed_ops, operations = _split_replayed_ops(operations, applied_op_ids)
+	conflict = _find_conflict(cr, operations, base_structure_version)
+	if conflict:
+		return conflict
+
 	temp_key_map: dict[str, str] = {}
-	affected_doc_keys: set[str] = set()
+	affected_doc_keys: set[str] = {op["doc_key"] for op in replayed_ops if op.get("doc_key")}
 	deleted_doc_keys: set[str] = set()
-	content_doc_keys: set[str] = set()
+	content_doc_keys: set[str] = set(affected_doc_keys)
 	by_type: dict[str, int] = {}
 
 	for op in operations:
@@ -1162,10 +1286,14 @@ def apply_cr_operations(
 	# belongs only in deleted_doc_keys, not in items[].
 	affected_doc_keys -= deleted_doc_keys
 
-	mark_hashes_stale(cr.head_revision)
-	touch_change_request(cr.name)
-
-	new_version = _bump_operation_version(cr)
+	# A batch that is all replays wrote nothing, so nothing moves.
+	if operations:
+		mark_hashes_stale(cr.head_revision)
+		touch_change_request(cr.name)
+		_record_applied_op_ids(cr, operations, applied_op_ids)
+		new_version = _bump_operation_version(cr)
+	else:
+		new_version = int(cr.operation_version or 0)
 
 	items: list[dict[str, Any]] = []
 	for dk in affected_doc_keys:
@@ -1173,7 +1301,7 @@ def apply_cr_operations(
 		if payload:
 			items.append(payload)
 
-	return {
+	result = {
 		"ok": True,
 		"current_version": new_version,
 		"temp_key_map": temp_key_map,
@@ -1182,9 +1310,80 @@ def apply_cr_operations(
 		"change_summary": {"count": len(operations), "by_type": by_type},
 		"changes": _diff_revision_items(
 			get_revision_item_map(cr.base_revision),
-			get_effective_revision_item_map(cr.head_revision),
+			get_revision_item_map(cr.head_revision),
 		),
 	}
+	# Only a batch that changed the tree reports it: a client adopts its own bump and nothing else.
+	if any(op["type"] in STRUCTURE_OPERATIONS for op in operations):
+		result["structure_version"] = _bump_structure_version(cr)
+	return result
+
+
+def _split_replayed_ops(
+	operations: list[Any], applied_op_ids: list[str]
+) -> tuple[list[dict[str, Any]], list[Any]]:
+	replayed, remaining = [], []
+	for op in operations:
+		op_id = op.get("op_id") if isinstance(op, dict) else None
+		if op_id is not None and (not isinstance(op_id, str) or len(op_id) > MAX_OP_ID_LENGTH):
+			frappe.throw(_("op_id must be a string of at most {0} characters").format(MAX_OP_ID_LENGTH))
+		(replayed if op_id in applied_op_ids else remaining).append(op)
+	return replayed, remaining
+
+
+def _record_applied_op_ids(cr: Document, operations: list[dict[str, Any]], applied_op_ids: list[str]) -> None:
+	new_ids = [op["op_id"] for op in operations if op.get("op_id")]
+	if not new_ids:
+		return
+	# A retry older than this many ops applies again. A table would remove the ceiling.
+	cr.applied_op_ids = frappe.as_json((applied_op_ids + new_ids)[-MAX_APPLIED_OP_IDS:], indent=None)
+	frappe.db.set_value(
+		"Wiki Change Request", cr.name, "applied_op_ids", cr.applied_op_ids, update_modified=False
+	)
+
+
+def _assert_snapshot_is_current(cr: Document) -> None:
+	"""After a lock wait, plain reads still use the old snapshot, so refuse rather than build on it."""
+	if cint(frappe.db.get_value("Wiki Change Request", cr.name, "operation_version")) != cr.operation_version:
+		frappe.throw(_("This draft just changed. Please try again."), frappe.TimestampMismatchError)
+
+
+def _find_conflict(
+	cr: Document, operations: list[dict[str, Any]], base_structure_version: int | str | None
+) -> dict[str, Any] | None:
+	"""Runs before any write, because a returned error still commits the request."""
+	if (
+		operations
+		and base_structure_version is not None
+		and cint(base_structure_version) < int(cr.structure_version or 0)
+	):
+		return {
+			"ok": False,
+			"error": "structure_conflict",
+			"structure_version": int(cr.structure_version or 0),
+			"message": _("This draft has changed elsewhere. Reload latest."),
+		}
+	for op in operations:
+		if isinstance(op, dict) and op.get("type") == "update_content" and _page_changed_since(cr, op):
+			return {
+				"ok": False,
+				"error": "page_conflict",
+				"doc_key": op.get("doc_key"),
+				"message": _("This draft has changed elsewhere. Reload latest."),
+			}
+	return None
+
+
+def _page_changed_since(cr: Document, op: dict[str, Any]) -> bool:
+	base_hash = op.get("base_content_hash")
+	if not base_hash:
+		return False
+	# A page created in this batch has only a temp key here, and nothing to conflict with.
+	item = get_revision_item(cr.head_revision, op.get("doc_key"))
+	if not item:
+		return False
+	_content, current_hash = get_blob_content_and_hash(item.get("content_blob"))
+	return current_hash not in (base_hash, content_hash(op.get("content") or ""))
 
 
 def _node_location(item_map: dict[str, dict[str, Any]], doc_key: str) -> dict[str, Any] | None:
@@ -1253,9 +1452,101 @@ def _sibling_position_map(item_map: dict[str, dict[str, Any]]) -> dict[str, int]
 def diff_change_request(name: str, scope: str = "summary", doc_key: str | None = None):
 	cr = frappe.get_doc("Wiki Change Request", name)
 	cr.check_permission("read")
-	base_items = get_revision_item_map(cr.base_revision)
-	head_items = get_effective_revision_item_map(cr.head_revision)
+	base_items, head_items = _diff_sides(cr)
 	return _diff_revision_items(base_items, head_items, scope, doc_key)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_change_request_review(name: str) -> dict[str, Any]:
+	"""The author, the last reviewer, and every changed page with both sides as markdown and reader HTML."""
+	cr = frappe.get_doc("Wiki Change Request", name)
+	cr.check_permission("read")
+	pages = rendered_changes(*_diff_sides(cr), cr.wiki_space)
+	users = user_cards({user for user in (cr.owner, cr.reviewed_by) if user})
+	return {"author": users[cr.owner], "reviewer": users.get(cr.reviewed_by), "pages": pages}
+
+
+def _diff_sides(cr: Document) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+	"""The two sides of a change request's diff. Once merged, main before the merge and what its pages became."""
+	base_items = get_revision_item_map(cr.base_revision)
+	head_items = get_revision_item_map(cr.head_revision)
+	main_before = _main_before_merge(cr)
+	if not main_before:
+		return base_items, head_items
+
+	before = get_revision_item_map(main_before)
+	merged = get_revision_item_map(cr.merge_revision)
+	after = dict(before)
+	for key in changed_doc_keys(base_items, head_items):
+		if key in merged:
+			after[key] = merged[key]
+		else:
+			after.pop(key, None)
+	return before, after
+
+
+def _main_before_merge(cr: Document) -> str | None:
+	merged_at = cr.merge_revision and frappe.db.get_value("Wiki Revision", cr.merge_revision, "created_at")
+	if not merged_at:
+		return None
+	# Older merges stored the change request's base as their parent, so only the time order is reliable.
+	previous = frappe.get_all(
+		"Wiki Revision",
+		filters={
+			"wiki_space": cr.wiki_space,
+			"is_working": 0,
+			"created_at": ("<=", merged_at),
+			"name": ("!=", cr.merge_revision),
+		},
+		pluck="name",
+		order_by="created_at desc, creation desc",
+		limit=1,
+	)
+	return previous[0] if previous else None
+
+
+def rendered_changes(
+	base_items: dict[str, dict[str, Any]],
+	head_items: dict[str, dict[str, Any]],
+	wiki_space: str,
+	doc_key: str | None = None,
+) -> list[dict[str, Any]]:
+	"""Each changed page with both sides rendered, or only `doc_key` when given."""
+	changes = _diff_revision_items(base_items, head_items)
+	if doc_key:
+		changes = [change for change in changes if change["doc_key"] == doc_key]
+
+	keys = [change["doc_key"] for change in changes]
+	base_contents = get_contents_for_items({key: base_items[key] for key in keys if key in base_items})
+	head_contents = get_contents_for_items({key: head_items[key] for key in keys if key in head_items})
+
+	pages = []
+	for change in changes:
+		key = change["doc_key"]
+		page = {
+			**change,
+			"base": _rendered_side(base_items.get(key), base_contents.get(key), wiki_space),
+			"head": _rendered_side(head_items.get(key), head_contents.get(key), wiki_space),
+			"location": {
+				"base": _node_location(base_items, key),
+				"head": _node_location(head_items, key),
+			},
+		}
+		pages.append(page)
+	return pages
+
+
+def _rendered_side(
+	item: dict[str, Any] | None, content: str | None, wiki_space: str
+) -> dict[str, Any] | None:
+	if not item or item.get("is_deleted"):
+		return None
+	content = content or ""
+	return {
+		"title": item.get("title"),
+		"content": content,
+		"html": resolve_wiki_links(render_markdown(content), wiki_space),
+	}
 
 
 def _diff_revision_items(
@@ -1457,6 +1748,7 @@ def request_changes(name: str, comment: str) -> None:
 	_assert_status(cr, {"In Review", "Approved"})
 
 	cr.status = "Changes Requested"
+	frappe.db.delete("Wiki Merge Conflict", {"change_request": cr.name})
 	cr.review_comment = comment
 	cr.reviewed_by = frappe.session.user
 	cr.reviewed_at = now_datetime()
@@ -1467,7 +1759,8 @@ def request_changes(name: str, comment: str) -> None:
 
 @frappe.whitelist()
 def reject_change_request(name: str, comment: str) -> None:
-	"""Reject an in-review (or approved) CR. Terminal — it will not be merged.
+	"""Reject a CR under review, including one waiting on the author for changes.
+	Terminal: it will not be merged.
 
 	Like `request_changes` a comment is required (it is the rejection reason the
 	author reads), but unlike it `Rejected` is a dead end: the author cannot
@@ -1483,7 +1776,7 @@ def reject_change_request(name: str, comment: str) -> None:
 			_("You do not have permission to review change requests in this space."),
 			frappe.PermissionError,
 		)
-	_assert_status(cr, {"In Review", "Approved"})
+	_assert_status(cr, {"In Review", "Approved", "Changes Requested"})
 
 	cr.status = "Rejected"
 	cr.review_comment = comment
@@ -1651,10 +1944,10 @@ def retry_merge_after_resolution(name: str) -> str:
 	# Rebuild the merge: start from current main, apply non-conflicting + resolved
 	base_items = get_revision_item_map(cr.base_revision)
 	ours_items = get_revision_item_map(space.main_revision)
-	theirs_items = get_effective_revision_item_map(cr.head_revision)
+	theirs_items = get_revision_item_map(cr.head_revision)
 
-	main_changed = _find_changed_keys(base_items, ours_items)
-	head_changed = _find_changed_keys(base_items, theirs_items)
+	main_changed = changed_doc_keys(base_items, ours_items)
+	head_changed = changed_doc_keys(base_items, theirs_items)
 	changed_keys = main_changed | head_changed
 
 	base_subset = {k: base_items[k] for k in changed_keys if k in base_items}
@@ -1729,7 +2022,7 @@ def retry_merge_after_resolution(name: str) -> str:
 			conflict_doc.insert(ignore_permissions=True)
 
 		if not frappe.flags.in_test:
-			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+			frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		frappe.throw(
 			_("{0} new conflict(s) detected during merge retry.").format(len(new_conflicts)),
@@ -1737,7 +2030,7 @@ def retry_merge_after_resolution(name: str) -> str:
 		)
 
 	_fix_orphaned_items(merged_items, ours_items)
-	merge_revision = create_merge_revision(cr, merged_items)
+	merge_revision = create_merge_revision(cr, merged_items, space.main_revision)
 
 	frappe.flags.in_apply_merge_revision = True
 	try:
@@ -1765,7 +2058,7 @@ def check_outdated(name: str) -> int:
 def _fast_forward_merge(cr: Document, space: Document) -> str:
 	"""Fast-forward merge: no concurrent changes since CR was created."""
 	base_items = get_revision_item_map(cr.base_revision)
-	effective_items = get_effective_revision_item_map(cr.head_revision)
+	effective_items = get_revision_item_map(cr.head_revision)
 
 	merged_items: dict[str, dict[str, Any]] = {}
 	for key, item in effective_items.items():
@@ -1774,7 +2067,7 @@ def _fast_forward_merge(cr: Document, space: Document) -> str:
 			merged_items[key] = normalized
 
 	_fix_orphaned_items(merged_items, effective_items)
-	merge_revision = create_merge_revision(cr, merged_items)
+	merge_revision = create_merge_revision(cr, merged_items, space.main_revision)
 
 	frappe.flags.in_apply_merge_revision = True
 	try:
@@ -1790,11 +2083,11 @@ def _three_way_merge(cr: Document, space: Document) -> str:
 	"""Three-way merge: concurrent changes require conflict resolution."""
 	base_items = get_revision_item_map(cr.base_revision)
 	ours_items = get_revision_item_map(space.main_revision)
-	theirs_items = get_effective_revision_item_map(cr.head_revision)
+	theirs_items = get_revision_item_map(cr.head_revision)
 
 	# Only load content for keys that actually changed in either branch
-	main_changed = _find_changed_keys(base_items, ours_items)
-	head_changed = _find_changed_keys(base_items, theirs_items)
+	main_changed = changed_doc_keys(base_items, ours_items)
+	head_changed = changed_doc_keys(base_items, theirs_items)
 	changed_keys = main_changed | head_changed
 
 	base_subset = {k: base_items[k] for k in changed_keys if k in base_items}
@@ -1847,12 +2140,12 @@ def _three_way_merge(cr: Document, space: Document) -> str:
 			conflict_doc.insert(ignore_permissions=True)
 
 		if not frappe.flags.in_test:
-			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+			frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 		frappe.throw(_("Merge conflicts detected"), frappe.ValidationError)
 
 	_fix_orphaned_items(merged_items, ours_items)
-	merge_revision = create_merge_revision(cr, merged_items)
+	merge_revision = create_merge_revision(cr, merged_items, space.main_revision)
 
 	frappe.flags.in_apply_merge_revision = True
 	try:
@@ -1862,46 +2155,6 @@ def _three_way_merge(cr: Document, space: Document) -> str:
 
 	_finalize_merge(cr, merge_revision)
 	return merge_revision.name
-
-
-def _find_changed_keys(
-	base_items: dict[str, dict[str, Any]], other_items: dict[str, dict[str, Any]]
-) -> set[str]:
-	"""Find doc_keys that differ between two revision item maps.
-
-	Compares metadata and content_blob without loading actual content text.
-	"""
-	changed: set[str] = set()
-	all_keys = set(base_items) | set(other_items)
-	compare_fields = [
-		"title",
-		"slug",
-		"route",
-		"parent_key",
-		"order_index",
-		"is_group",
-		"is_published",
-		"is_external_link",
-		"external_url",
-		"is_tab",
-		"tab_icon",
-		"content_blob",
-		"is_deleted",
-	]
-
-	for key in all_keys:
-		base = base_items.get(key)
-		other = other_items.get(key)
-		if base is None or other is None:
-			changed.add(key)
-			continue
-
-		for field in compare_fields:
-			if base.get(field) != other.get(field):
-				changed.add(key)
-				break
-
-	return changed
 
 
 def _fix_orphaned_items(
@@ -2044,7 +2297,7 @@ def _apply_merge_changes_only(
 	- Does full doc.save() only for structural changes and additions
 	"""
 	new_items = get_revision_item_map(merge_revision.name)
-	changed_keys = _find_changed_keys(prev_items, new_items)
+	changed_keys = changed_doc_keys(prev_items, new_items)
 
 	if not changed_keys:
 		frappe.db.set_value("Wiki Space", space.name, "main_revision", merge_revision.name)
@@ -2067,6 +2320,9 @@ def _apply_merge_changes_only(
 	content_only_keys, structural_keys, added_keys, deleted_keys = _classify_changes(
 		prev_items, new_items, changed_keys
 	)
+	full_save_keys = structural_keys | added_keys
+	if full_save_keys or deleted_keys:
+		lock_wiki_tree()
 
 	# Batch-load content blobs for all non-deleted changed items (1 query)
 	need_content_keys = content_only_keys | structural_keys | added_keys
@@ -2114,67 +2370,93 @@ def _apply_merge_changes_only(
 		touch_space_last_edited(space.name)
 
 	# Structural changes and additions need full save (process in tree order)
-	full_save_keys = structural_keys | added_keys
-	if full_save_keys:
-		ordered_keys = build_tree_order(new_items)
-		for doc_key in ordered_keys:
-			if doc_key not in full_save_keys:
-				continue
-
-			item = new_items[doc_key]
-			if item.get("is_deleted"):
-				continue
-
-			parent_name = None
-			if doc_key == root_doc_key:
-				parent_name = None
-			elif item.get("parent_key"):
-				parent_name = key_to_name.get(item.get("parent_key"))
-			elif space.root_group:
-				parent_name = space.root_group
-
-			if doc_key in key_to_name:
-				doc = frappe.get_doc("Wiki Document", key_to_name[doc_key])
-			else:
-				existing_name = frappe.db.get_value("Wiki Document", {"doc_key": doc_key}, "name")
-				if existing_name:
-					doc = frappe.get_doc("Wiki Document", existing_name)
-				else:
-					doc = frappe.new_doc("Wiki Document")
-					doc.doc_key = doc_key
-
-			doc.title = item.get("title")
-			doc.slug = item.get("slug") or cleanup_page_name(item.get("title") or "")
-			if item.get("route"):
-				doc.route = item["route"]
-			doc.is_group = item.get("is_group")
-			doc.is_tab = item.get("is_tab")
-			doc.tab_icon = item.get("tab_icon")
-			doc.is_published = item.get("is_published")
-			doc.is_external_link = item.get("is_external_link")
-			doc.external_url = item.get("external_url")
-			if doc_key == root_doc_key:
-				doc.parent_wiki_document = None
-			else:
-				doc.parent_wiki_document = parent_name or space.root_group
-			doc.sort_order = item.get("order_index") or 0
-
-			content_blob = item.get("content_blob")
-			doc.content = blob_contents.get(content_blob, "") if content_blob else ""
-
-			if doc.is_new():
-				doc.insert()
-				key_to_name[doc_key] = doc.name
-			else:
-				doc.save()
-
-	# Delete AFTER saves — children must be reparented before parents are deleted
-	_delete_wiki_documents(deleted_keys, key_to_name, root_doc_key)
+	frappe.flags.defer_wiki_nested_set = True
+	try:
+		left_spaces = _save_changed_documents(
+			space, new_items, full_save_keys, key_to_name, root_doc_key, blob_contents
+		)
+		# Delete AFTER saves — children must be reparented before parents are deleted
+		_delete_wiki_documents(deleted_keys, key_to_name, root_doc_key)
+	finally:
+		frappe.flags.defer_wiki_nested_set = False
+	if full_save_keys or deleted_keys:
+		for space_name in {space.name, *left_spaces}:
+			rebuild_space_nested_set(space_name)
 
 	# Reconcile sort_order for unchanged items whose live value drifted
 	_reconcile_sort_order(new_items, key_to_name, changed_keys)
 
 	frappe.db.set_value("Wiki Space", space.name, "main_revision", merge_revision.name)
+
+
+def _save_changed_documents(
+	space: Document,
+	new_items: dict[str, dict[str, Any]],
+	full_save_keys: set[str],
+	key_to_name: dict[str, str],
+	root_doc_key: str,
+	blob_contents: dict[str, str],
+) -> set[str]:
+	"""Save added and restructured pages, and return the other spaces any of them were pulled from."""
+	left_spaces: set[str] = set()
+	if not full_save_keys:
+		return left_spaces
+
+	ordered_keys = build_tree_order(new_items)
+	for doc_key in ordered_keys:
+		if doc_key not in full_save_keys:
+			continue
+
+		item = new_items[doc_key]
+		if item.get("is_deleted"):
+			continue
+
+		parent_name = None
+		if doc_key == root_doc_key:
+			parent_name = None
+		elif item.get("parent_key"):
+			parent_name = key_to_name.get(item.get("parent_key"))
+		elif space.root_group:
+			parent_name = space.root_group
+
+		if doc_key in key_to_name:
+			doc = frappe.get_doc("Wiki Document", key_to_name[doc_key])
+		else:
+			existing_name = frappe.db.get_value("Wiki Document", {"doc_key": doc_key}, "name")
+			if existing_name:
+				doc = frappe.get_doc("Wiki Document", existing_name)
+				if left_space := _get_wiki_space_for_document(existing_name):
+					left_spaces.add(left_space)
+			else:
+				doc = frappe.new_doc("Wiki Document")
+				doc.doc_key = doc_key
+
+		doc.title = item.get("title")
+		doc.slug = item.get("slug") or cleanup_page_name(item.get("title") or "")
+		if item.get("route"):
+			doc.route = item["route"]
+		doc.is_group = item.get("is_group")
+		doc.is_tab = item.get("is_tab")
+		doc.tab_icon = item.get("tab_icon")
+		doc.is_published = item.get("is_published")
+		doc.is_external_link = item.get("is_external_link")
+		doc.external_url = item.get("external_url")
+		if doc_key == root_doc_key:
+			doc.parent_wiki_document = None
+		else:
+			doc.parent_wiki_document = parent_name or space.root_group
+		doc.sort_order = item.get("order_index") or 0
+
+		content_blob = item.get("content_blob")
+		doc.content = blob_contents.get(content_blob, "") if content_blob else ""
+
+		if doc.is_new():
+			doc.insert()
+			key_to_name[doc_key] = doc.name
+		else:
+			doc.save()
+
+	return left_spaces
 
 
 def _finalize_merge(cr: Document, merge_revision: Document) -> None:
@@ -2481,132 +2763,14 @@ def with_content_blob(item: dict[str, Any] | None, content: str) -> dict[str, An
 	return item
 
 
-def create_merge_revision(cr: Document, merged_items: dict[str, dict[str, Any]]) -> Document:
-	revision = frappe.new_doc("Wiki Revision")
-	revision.wiki_space = cr.wiki_space
-	revision.change_request = cr.name
-	revision.parent_revision = cr.base_revision
-	revision.message = f"Merge {cr.name}"
-	revision.is_merge = 1
-	revision.is_working = 0
-	revision.created_by = frappe.session.user
-	revision.created_at = now_datetime()
-	revision.insert(ignore_permissions=True)
-
-	for item in merged_items.values():
-		new_item = frappe.new_doc("Wiki Revision Item")
-		new_item.revision = revision.name
-		new_item.doc_key = item.get("doc_key")
-		new_item.title = item.get("title")
-		new_item.slug = item.get("slug")
-		new_item.route = item.get("route")
-		new_item.is_group = item.get("is_group")
-		new_item.is_tab = item.get("is_tab")
-		new_item.tab_icon = item.get("tab_icon")
-		new_item.is_published = item.get("is_published")
-		new_item.is_external_link = item.get("is_external_link")
-		new_item.external_url = item.get("external_url")
-		new_item.parent_key = item.get("parent_key")
-		new_item.order_index = item.get("order_index")
-		new_item.content_blob = item.get("content_blob")
-		new_item.is_deleted = 0
-		new_item.insert(ignore_permissions=True)
-
-	recompute_revision_hashes(revision.name)
-	return revision
-
-
-def apply_merge_revision(space: Document, revision: Document) -> None:
-	from wiki.frappe_wiki.doctype.wiki_document.wiki_document import clear_wiki_tree_cache
-
-	frappe.flags.in_apply_merge_revision = True
-	try:
-		_apply_merge_revision(space, revision)
-	finally:
-		frappe.flags.in_apply_merge_revision = False
-
-	# Merges rewrite structure/sort_order with raw db writes that skip on_update.
-	clear_wiki_tree_cache(space.name)
-
-
-def _apply_merge_revision(space: Document, revision: Document) -> None:
-	items = get_revision_item_map(revision.name)
-	ordered_keys = build_tree_order(items)
-	root_doc_key = frappe.get_value("Wiki Document", space.root_group, "doc_key")
-
-	# Get all docs in this wiki space using nested set model
-	root_lft, root_rgt = frappe.get_value("Wiki Document", space.root_group, ["lft", "rgt"])
-	space_docs = frappe.get_all(
-		"Wiki Document",
-		fields=["name", "doc_key"],
-		filters=[
-			["lft", ">=", root_lft],
-			["rgt", "<=", root_rgt],
-			["doc_key", "is", "set"],
-		],
+def create_merge_revision(
+	cr: Document, merged_items: dict[str, dict[str, Any]], main_revision: str | None
+) -> Document:
+	return create_revision(
+		cr.wiki_space,
+		merged_items,
+		main_revision,
+		change_request=cr.name,
+		message=f"Merge {cr.name}",
+		is_merge=1,
 	)
-	key_to_name = {doc["doc_key"]: doc["name"] for doc in space_docs}
-
-	# Collect docs to delete (exist in space but not in merge revision)
-	delete_doc_keys: set[str] = set()
-	for doc_key in list(key_to_name):
-		if doc_key == root_doc_key:
-			continue
-		if doc_key not in items:
-			delete_doc_keys.add(doc_key)
-
-	for doc_key in ordered_keys:
-		item = items[doc_key]
-		if item.get("is_deleted"):
-			continue
-
-		parent_name = None
-		if doc_key == root_doc_key:
-			parent_name = None
-		elif item.get("parent_key"):
-			parent_name = key_to_name.get(item.get("parent_key"))
-		elif space.root_group:
-			parent_name = space.root_group
-
-		if doc_key in key_to_name:
-			doc = frappe.get_doc("Wiki Document", key_to_name[doc_key])
-		else:
-			# Check if a document with this doc_key exists outside the space's tree
-			existing_name = frappe.db.get_value("Wiki Document", {"doc_key": doc_key}, "name")
-			if existing_name:
-				doc = frappe.get_doc("Wiki Document", existing_name)
-			else:
-				doc = frappe.new_doc("Wiki Document")
-				doc.doc_key = doc_key
-
-		doc.title = item.get("title")
-		doc.slug = item.get("slug") or cleanup_page_name(item.get("title") or "")
-		if item.get("route"):
-			doc.route = item["route"]
-		doc.is_group = item.get("is_group")
-		doc.is_tab = item.get("is_tab")
-		doc.tab_icon = item.get("tab_icon")
-		doc.is_published = item.get("is_published")
-		doc.is_external_link = item.get("is_external_link")
-		doc.external_url = item.get("external_url")
-		if doc_key == root_doc_key:
-			doc.parent_wiki_document = None
-		else:
-			doc.parent_wiki_document = parent_name or space.root_group
-		doc.sort_order = item.get("order_index") or 0
-
-		content_blob = item.get("content_blob")
-		if content_blob:
-			content = frappe.get_value("Wiki Content Blob", content_blob, "content")
-			doc.content = content
-
-		if doc.is_new():
-			doc.insert()
-			key_to_name[doc_key] = doc.name
-		else:
-			doc.save()
-
-	# Delete AFTER saves — children must be reparented before parents are deleted
-	_delete_wiki_documents(delete_doc_keys, key_to_name, root_doc_key)
-
-	frappe.db.set_value("Wiki Space", space.name, "main_revision", revision.name)
