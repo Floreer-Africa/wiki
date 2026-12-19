@@ -49,7 +49,7 @@
 					     says there is more behind Load more. -->
 					<span
 						v-if="activeCountLabel"
-						class="shrink-0 text-sm text-ink-gray-5"
+						class="bidi-text shrink-0 text-sm text-ink-gray-5"
 					>
 						{{ activeCountLabel }}
 					</span>
@@ -137,15 +137,15 @@ const CHANGE_REQUEST_FIELDS = [
 ];
 
 const reviewRowRoute = (row) => ({
-	name: 'ChangeRequestReview',
-	params: { changeRequestId: row.name },
+	name: 'SpaceChangeRequest',
+	params: { spaceId: row.wiki_space, changeRequestId: row.name },
 });
 
 function getRowRoute(row) {
 	if (row.status === 'Draft' || row.status === 'Changes Requested') {
 		return { name: 'SpaceDetails', params: { spaceId: row.wiki_space } };
 	}
-	return { name: 'ChangeRequestReview', params: { changeRequestId: row.name } };
+	return reviewRowRoute(row);
 }
 
 function listOptions(emptyState, rowRoute) {
@@ -300,7 +300,7 @@ function openAssign(row) {
 
 function onAssigned() {
 	// Refresh only the inboxes that have actually been opened (and thus exist).
-	resources['assigned']?.reload();
-	resources['all']?.reload();
+	resources.assigned?.reload();
+	resources.all?.reload();
 }
 </script>

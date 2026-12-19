@@ -878,20 +878,26 @@ class TestReorderParentChange(WikiFixtureMixin, FrappeTestCase):
 		with self.assertRaises(NestedSetRecursionError):
 			self.move(group.name, child.name)
 
-	def test_move_cost_does_not_grow_with_site_size(self):
+	def count_second_move_queries(self) -> int:
+		# A fresh space each time, so both counts see the same revision chain.
 		space = create_test_wiki_space(self)
 		group_a = create_wiki_document(self, space.root_group, "Group A", is_group=True)
 		group_b = create_wiki_document(self, space.root_group, "Group B", is_group=True)
 		page = create_wiki_document(self, group_a.name, "Page")
 
 		self.move(page.name, group_b.name)
-		baseline = self.count_move_queries(page.name, group_a.name)
+		return self.count_move_queries(page.name, group_a.name)
+
+	def test_move_cost_does_not_grow_with_site_size(self):
+		# The first run fills the site caches that earlier tests cleared.
+		self.count_second_move_queries()
+		baseline = self.count_second_move_queries()
 
 		other_space = create_test_wiki_space(self)
 		for index in range(20):
 			create_wiki_document(self, other_space.root_group, f"Other {index}")
 
-		self.assertEqual(self.count_move_queries(page.name, group_b.name), baseline)
+		self.assertEqual(self.count_second_move_queries(), baseline)
 
 
 class TestRestrictedSpaces(WikiFixtureMixin, FrappeTestCase):
@@ -995,7 +1001,7 @@ class TestSpaceBootstrap(WikiFixtureMixin, FrappeTestCase):
 		frappe.set_user("Administrator")
 		frappe.db.rollback()
 
-	def test_an_editor_gets_their_draft(self):
+	def test_opening_a_space_starts_no_change_request(self):
 		from wiki.api.wiki_space import get_space_bootstrap
 
 		space = self.wiki.space(pages=[{"title": "Alpha"}])
@@ -1004,8 +1010,75 @@ class TestSpaceBootstrap(WikiFixtureMixin, FrappeTestCase):
 
 		self.assertEqual(bootstrap["doc"]["name"], space.name)
 		self.assertTrue(bootstrap["capabilities"]["can_contribute"])
-		self.assertEqual(bootstrap["change_request"]["wiki_space"], space.name)
-		self.assertEqual(bootstrap["change_request"]["owner"], "Administrator")
+		self.assertIsNone(bootstrap["change_request"])
+		self.assertFalse(frappe.db.exists("Wiki Change Request", {"wiki_space": space.name}))
+
+	def test_an_editor_gets_the_change_request_they_started(self):
+		from wiki.api.wiki_space import get_space_bootstrap
+		from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import create_change_request
+
+		space = self.wiki.space(pages=[{"title": "Alpha"}])
+		cr = create_change_request(space.name, "Fix the intro")
+
+		bootstrap = get_space_bootstrap(space.name)
+
+		self.assertEqual(bootstrap["change_request"]["name"], cr.name)
+		self.assertEqual(bootstrap["change_request"]["title"], "Fix the intro")
+
+	def test_a_change_request_in_review_is_not_returned(self):
+		from wiki.api.wiki_space import get_space_bootstrap
+		from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import create_change_request
+
+		space = self.wiki.space(pages=[{"title": "Alpha"}])
+		cr = create_change_request(space.name, "Fix the intro")
+		frappe.db.set_value("Wiki Change Request", cr.name, "status", "In Review")
+
+		self.assertIsNone(get_space_bootstrap(space.name)["change_request"])
+
+	def test_a_change_request_in_review_is_returned_when_asked_for(self):
+		from wiki.api.wiki_space import get_space_bootstrap
+		from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import create_change_request
+
+		space = self.wiki.space(pages=[{"title": "Alpha"}])
+		draft = create_change_request(space.name, "Another draft")
+		cr = create_change_request(space.name, "Fix the intro")
+		frappe.db.set_value("Wiki Change Request", cr.name, "status", "In Review")
+
+		bootstrap = get_space_bootstrap(space.name, change_request=cr.name)
+
+		self.assertEqual(bootstrap["change_request"]["name"], cr.name)
+		self.assertEqual(
+			get_space_bootstrap(space.name, change_request="missing")["change_request"]["name"], draft.name
+		)
+
+	def test_a_change_request_in_review_is_not_resumed_by_a_contributor_who_cannot_edit_it(self):
+		from wiki.api.wiki_space import get_space_bootstrap
+		from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import create_change_request
+
+		space = self.wiki.space(pages=[{"title": "Alpha"}])
+		cr = create_change_request(space.name, "Fix the intro")
+		frappe.db.set_value("Wiki Change Request", cr.name, "status", "In Review")
+		frappe.set_user(create_test_user("bootstrap-contributor@example.com", ["Wiki User"]).name)
+
+		bootstrap = get_space_bootstrap(space.name, change_request=cr.name)
+
+		self.assertTrue(bootstrap["capabilities"]["can_contribute"])
+		self.assertIsNone(bootstrap["change_request"])
+
+	def test_a_stale_empty_draft_is_skipped_and_left_alone(self):
+		from wiki.api.wiki_space import get_space_bootstrap
+		from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import create_change_request
+		from wiki.frappe_wiki.doctype.wiki_revision.wiki_revision import create_revision_from_live_tree
+
+		space = self.wiki.space(pages=[{"title": "Alpha"}])
+		cr = create_change_request(space.name, "Abandoned")
+		newer_main = create_revision_from_live_tree(space.name, message="advance main")
+		frappe.db.set_value("Wiki Space", space.name, "main_revision", newer_main.name)
+
+		self.assertIsNone(get_space_bootstrap(space.name)["change_request"])
+		self.assertEqual(
+			frappe.db.get_value("Wiki Change Request", cr.name, ["status", "outdated"]), ("Draft", 0)
+		)
 
 	def test_a_reader_who_cannot_contribute_gets_no_draft(self):
 		from wiki.api.wiki_space import get_space_bootstrap
@@ -1055,6 +1128,7 @@ class TestAppBoot(FrappeTestCase):
 
 		self.assertEqual(boot["user_info"]["name"], "Administrator")
 		self.assertIn({"role": "System Manager"}, boot["user_info"]["roles"])
+		self.assertEqual(boot["user_info"]["user_type"], "System User")
 		# wiki-app.html renders each boot key with Jinja's plain-json `tojson`.
 		json.dumps(boot)
 
@@ -1064,6 +1138,38 @@ class TestAppBoot(FrappeTestCase):
 		frappe.set_user("Guest")
 
 		self.assertEqual(get_boot()["user_info"], {"is_logged_in": False})
+
+	def test_the_boot_carries_the_request_language(self):
+		from wiki.www.wiki_app import get_boot
+
+		self.use_request_language("ar")
+
+		self.assertEqual(get_boot()["lang"], "ar")
+
+	def test_translations_follow_the_request_language(self):
+		from wiki.api import get_translations
+
+		# Administrator and users with a cleared language follow the request language.
+		user = create_test_user("translations-system-lang@example.com", ["Wiki User"])
+		frappe.db.set_value("User", user.name, "language", None)
+		translation = frappe.get_doc(
+			{
+				"doctype": "Translation",
+				"language": "fr",
+				"source_text": "Wiki RTL boot check",
+				"translated_text": "Verification RTL du wiki",
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(translation.delete, ignore_permissions=True)
+		frappe.set_user(user.name)
+		self.use_request_language("fr")
+
+		self.assertEqual(get_translations().get("Wiki RTL boot check"), "Verification RTL du wiki")
+
+	def use_request_language(self, lang):
+		previous = frappe.local.lang
+		frappe.local.lang = lang
+		self.addCleanup(setattr, frappe.local, "lang", previous)
 
 
 class TestSpaceStats(WikiFixtureMixin, FrappeTestCase):
@@ -1429,3 +1535,32 @@ class TestWikiWebpConversion(FrappeTestCase):
 		self.assertTrue(url.endswith(".webp"))
 		with open(taken_path, "rb") as f:
 			self.assertEqual(f.read(), b"the other request's image")
+
+
+class TestUploadWikiAsset(FrappeTestCase):
+	"""Tests for upload_wiki_asset."""
+
+	def tearDown(self):
+		frappe.clear_messages()
+		frappe.db.rollback()
+
+	def test_broken_pdf_is_rejected_with_a_readable_reason(self):
+		from unittest.mock import patch
+
+		from wiki.api import upload_wiki_asset
+
+		def save_broken_pdf():
+			return frappe.get_doc(
+				{
+					"doctype": "File",
+					"file_name": "broken.pdf",
+					"is_private": 0,
+					"content": b"%PDF-1.4 broken",
+				}
+			).insert()
+
+		with patch("frappe.handler.upload_file", side_effect=save_broken_pdf):
+			with self.assertRaises(frappe.ValidationError) as caught:
+				upload_wiki_asset()
+
+		self.assertEqual(str(caught.exception), "This PDF could not be read. The file may be damaged.")

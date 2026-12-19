@@ -100,7 +100,7 @@ function closeViewer() {
 					<span class="lucide-trash-2 size-4" aria-hidden="true" />
 				</button>
 			</div>
-			<div class="wiki-pdf-error-body">Upload failed: {{ error }}</div>
+			<div class="wiki-pdf-error-body">{{ error }}</div>
 		</div>
 
 		<!-- Loaded state -->
@@ -218,7 +218,7 @@ function closeViewer() {
 	display: flex;
 	align-items: center;
 	gap: 0.125rem;
-	margin-left: auto;
+	margin-inline-start: auto;
 	flex-shrink: 0;
 }
 

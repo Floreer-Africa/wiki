@@ -8,7 +8,7 @@
 		:variant="variant"
 		:theme="theme"
 		:size="size"
-		:loading="crStore.isSubmitting"
+		:loading="crStore.finalizing === 'submitting'"
 		:disabled="submitDisabled"
 		:title="submitButtonTitle"
 		@click="showConfirmDialog = true"
@@ -24,18 +24,42 @@
 	<Dialog
 		v-model:open="showConfirmDialog"
 		:title="__('Submit for review')"
-		:message="confirmMessage"
 		icon="lucide-git-branch"
 		theme="blue"
 		:actions="confirmActions"
-	/>
+	>
+		<template #default>
+			<div class="space-y-4">
+				<p class="bidi-text text-p-base text-ink-gray-7">{{ confirmMessage }}</p>
+				<FormControl
+					v-model="title"
+					:label="__('Title')"
+					type="text"
+					:placeholder="__('What did you change?')"
+					:maxlength="CHANGE_REQUEST_TITLE_MAX_LENGTH"
+					required
+					autofocus
+				/>
+				<FormControl
+					v-model="description"
+					:label="__('Description')"
+					type="textarea"
+					:placeholder="__('Describe the change')"
+					:rows="3"
+				/>
+			</div>
+		</template>
+	</Dialog>
 </template>
 
 <script setup>
-import { Button, Dialog } from 'frappe-ui';
-import { computed, ref } from 'vue';
+import { Button, Dialog, FormControl, toast } from 'frappe-ui';
+import { computed, ref, watch } from 'vue';
 import { useChangeRequestActions } from '../composables/useChangeRequestActions';
-import { useChangeRequestStore } from '../stores/changeRequest';
+import {
+	CHANGE_REQUEST_TITLE_MAX_LENGTH,
+	useChangeRequestStore,
+} from '../stores/changeRequest';
 import { useDraftWorkspaceStore } from '../stores/draftWorkspace';
 import { useSpaceStore } from '../stores/space';
 
@@ -52,7 +76,7 @@ defineProps({
 	},
 	size: {
 		type: String,
-		default: 'md',
+		default: 'sm',
 	},
 });
 
@@ -62,13 +86,21 @@ const spaceStore = useSpaceStore();
 const crActions = useChangeRequestActions();
 
 const showConfirmDialog = ref(false);
+const title = ref('');
+const description = ref('');
 
-// A submitted or merging change request has nothing left to submit, and a
-// synced space never opens one at all.
+// Edit starts the change request under a placeholder title, so submitting is where it gets named.
+watch(showConfirmDialog, (open) => {
+	if (!open) return;
+	title.value = crStore.currentChangeRequest?.title || '';
+	description.value = crStore.currentChangeRequest?.description || '';
+	crActions.flushUnsavedPages();
+});
+
+// A submitted or merging change request has nothing left to submit.
 const visible = computed(() => {
-	if (spaceStore.isGitSynced) return false;
-	if (!crStore.isChangeRequestMode) return false;
-	if (crStore.finalizing) return false;
+	if (!spaceStore.isEditing) return false;
+	if (crStore.finalizing) return crStore.finalizing === 'submitting';
 	// Autosave waits for a pause before typing becomes a change row. Counting an
 	// unsaved buffer as submittable work keeps the button from disappearing in
 	// that window — there is no Save button left to fill it.
@@ -109,12 +141,17 @@ const submitButtonTitle = computed(() => {
 // The count is the whole point of the confirmation: what is about to leave
 // your hands. Phrased as the consequence rather than "are you sure", which
 // asks the user to re-derive it.
-const confirmMessage = computed(() =>
-	__('{0} pending {1} will be sent for review.', [
+const confirmMessage = computed(() => {
+	const blocker = draftStore.finalizationBlocker;
+	if (blocker === 'unsaved' || blocker === 'pending') {
+		return __('Saving your changes...');
+	}
+	if (blocker) return submitButtonTitle.value;
+	return __('{0} pending {1} will be sent for review.', [
 		crStore.changeCount,
 		crStore.changeCount === 1 ? __('change') : __('changes'),
-	]),
-);
+	]);
+});
 
 const confirmActions = computed(() => [
 	{
@@ -126,11 +163,28 @@ const confirmActions = computed(() => [
 		label: __('Submit'),
 		variant: 'solid',
 		loading: crStore.isSubmitting,
+		disabled: !title.value.trim() || Boolean(draftStore.finalizationBlocker),
 		onClick: ({ close }) => confirmSubmit(close),
 	},
 ]);
 
-function confirmSubmit(closeDialog) {
+async function confirmSubmit(closeDialog) {
+	const current = crStore.currentChangeRequest;
+	const changes = {
+		title: title.value.trim(),
+		description: description.value.trim(),
+	};
+	if (
+		changes.title !== current?.title ||
+		changes.description !== (current?.description || '')
+	) {
+		try {
+			await crStore.updateChangeRequest(changes);
+		} catch (error) {
+			toast.error(error.messages?.[0] || __('Error updating title'));
+			return;
+		}
+	}
 	closeDialog();
 	crActions.submitForReview();
 }

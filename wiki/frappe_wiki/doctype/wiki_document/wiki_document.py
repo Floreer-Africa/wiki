@@ -17,7 +17,7 @@ from frappe.website.website_components.metatags import MetaTags
 from werkzeug.wrappers import Response
 
 from wiki.telemetry import capture, reader_config
-from wiki.utils import fingerprint_js_url
+from wiki.utils import fingerprint_js_url, see_latest_rows_after_lock_wait
 from wiki.wiki.markdown import render_markdown, render_markdown_with_toc
 
 WIKI_DOCUMENT_PRINT_FORMAT = "Standard Wiki Document"
@@ -193,6 +193,19 @@ class WikiDocument(NestedSet):
 		if space_name:
 			lock_wiki_space(space_name)
 
+	def on_update(self):
+		# Each update_nsm shifts lft/rgt across the whole table; bulk writers renumber once at the end.
+		if frappe.flags.defer_wiki_nested_set:
+			self.validate_ledger()
+			return
+		super().on_update()
+
+	def on_trash(self, allow_root_deletion=False):
+		if frappe.flags.defer_wiki_nested_set:
+			self.validate_if_child_exists()
+			return
+		super().on_trash(allow_root_deletion)
+
 	def after_insert(self):
 		# A space's root group is scaffolding, not something anyone authored.
 		if not self.parent_wiki_document:
@@ -364,11 +377,24 @@ class WikiDocument(NestedSet):
 		# get_cached_value can't cache a lookup by filters, so resolve the name and read by it.
 		space_name = root_group and frappe.db.get_value("Wiki Space", {"root_group": root_group}, "name")
 		wiki_space = space_name and frappe.get_cached_value(
-			"Wiki Space", space_name, ["name", "space_name", "route"], as_dict=True
+			"Wiki Space", space_name, ["name", "space_name", "route", "meta_title_suffix"], as_dict=True
 		)
 		if memo is not None:
 			memo["wiki_space"] = wiki_space or None
 		return wiki_space or None
+
+	def get_meta_title(self, wiki_space: dict | None) -> str:
+		"""The page's <title>: its own meta title, else its title plus the space's suffix.
+
+		The suffix defaults to the space name. A suffix the title already contains is not added again.
+		"""
+		if self.meta_title:
+			return self.meta_title
+		wiki_space = wiki_space or {}
+		suffix = wiki_space.get("meta_title_suffix") or wiki_space.get("space_name")
+		if not suffix or suffix in self.title:
+			return self.title
+		return f"{self.title} | {suffix}"
 
 	def get_space_name(self) -> str | None:
 		return self.wiki_space or (self.get_wiki_space() or {}).get("name")
@@ -380,7 +406,7 @@ class WikiDocument(NestedSet):
 		github_url = self._get_github_edit_url(wiki_space.name)
 		if github_url is not None:
 			return github_url
-		return f"/{APP_ROUTE}/spaces/{wiki_space.name}/page/{self.name}"
+		return f"/{APP_ROUTE}/spaces/{wiki_space.name}/page/{self.name}?edit=1"
 
 	def _get_github_edit_url(self, space_name: str) -> str | None:
 		"""Edit target for a git-synced space: the source file in GitHub's editor.
@@ -527,6 +553,13 @@ class WikiDocument(NestedSet):
 
 		return nested_tree, adjacent_docs
 
+	def get_folder_name(self) -> str | None:
+		"""Title of the folder holding this page; None when it sits directly under the space root."""
+		ancestors = self.get_ancestors()
+		if len(ancestors) < 2:
+			return None
+		return frappe.get_cached_value("Wiki Document", ancestors[0], "title")
+
 	@frappe.whitelist()
 	def get_breadcrumbs(self) -> dict:
 		"""Get the breadcrumb trail for this Wiki Document including space info."""
@@ -591,6 +624,7 @@ class WikiDocument(NestedSet):
 			"prev_doc": adjacent_docs["prev"],
 			"next_doc": adjacent_docs["next"],
 			"edit_link": self.get_edit_link(),
+			"folder_name": self.get_folder_name(),
 			"last_updated": pretty_date(self.modified),
 			"last_updated_on": self.get_formatted("modified"),
 			"disable_indexing": self.disable_indexing,
@@ -636,7 +670,7 @@ class WikiDocument(NestedSet):
 		}
 
 		metatags = {
-			"title": self.meta_title or self.title,
+			"title": self.get_meta_title(wiki_space),
 			"og:site_name": wiki_space.get("space_name") if wiki_space else None,
 		}
 		if self.meta_description:
@@ -678,15 +712,24 @@ class WikiDocument(NestedSet):
 				else [],
 				"favicon": wiki_space_doc.favicon,
 				"nested_tree": nested_tree,
+				"folder_name": self.get_folder_name(),
 				"prev_doc": adjacent_docs["prev"],
 				"next_doc": adjacent_docs["next"],
 				# Escape "<" so user-supplied titles can't close the
 				# <script> element the template embeds this JSON into.
 				"breadcrumbs": json.dumps(self.get_breadcrumb_list(wiki_space)).replace("<", "\\u003c"),
+				"live_reload": self.get_live_reload(wiki_space_doc),
 			}
 		)
 
 		return context
+
+	def get_live_reload(self, wiki_space_doc) -> dict | None:
+		"""In developer mode, a git-synced page reloads itself after each sync, such as a local docs preview."""
+		if not frappe.conf.developer_mode or not wiki_space_doc.git_synced:
+			return None
+		sha = frappe.db.get_value("Wiki Space", wiki_space_doc.name, "last_synced_commit_sha")
+		return {"space": wiki_space_doc.name, "sha": sha}
 
 	def get_og_image_url(self) -> str | None:
 		"""Path to this page's auto-generated OG card, or None when it has none.
@@ -890,7 +933,8 @@ class WikiDocumentRenderer(BaseRenderer):
 		context["fingerprint_js_url"] = fingerprint_js_url()
 		context["telemetry"] = reader_config()
 
-		html = frappe.render_template("templates/wiki/document.html", context)
+		# The template is a literal path owned by this app; only the context varies.
+		html = frappe.render_template("templates/wiki/document.html", context)  # nosemgrep: frappe-ssti
 		response = self.build_response(html)
 		# This URL has two representations, so every response from it -- HTML
 		# included -- has to tell caches which header picked this one.
@@ -1188,7 +1232,25 @@ def get_breadcrumbs(name: str) -> dict:
 	return doc.get_breadcrumbs()
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(methods=["GET"])
+def get_page_html(name: str) -> dict:
+	"""Rendered HTML and outline for the app's read mode.
+
+	Includes unpublished pages, since space readers see them in the app.
+	The outline ignores the reader's TOC setting, like the editor.
+	"""
+	doc = frappe.get_cached_doc("Wiki Document", name)
+	doc.check_permission("read")
+	html, toc = get_rendered_content(doc.name, doc.content or "")
+	return {
+		"html": resolve_wiki_links(html, doc.get_space_name()),
+		"toc": toc,
+		"modified": doc.modified,
+		"modified_by": doc.modified_by,
+	}
+
+
+@frappe.whitelist(allow_guest=True)  # nosemgrep: guest-whitelisted-method
 def get_page_data(route: str) -> dict:
 	"""Page data for client-side navigation between pages of an already rendered space."""
 	doc_name = frappe.db.get_value(
@@ -1201,7 +1263,7 @@ def get_page_data(route: str) -> dict:
 	return doc.get_navigation_data()
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True)  # nosemgrep: guest-whitelisted-method
 def download_pdf(route: str):
 	doc_name = frappe.db.get_value(
 		"Wiki Document", {"route": route, "is_group": 0, "is_external_link": 0}, "name"
@@ -1258,14 +1320,14 @@ def on_wiki_document_update(doc, method):
 
 
 def _drop_from_search_index_on_unpublish(doc):
-	from wiki.frappe_wiki.doctype.wiki_document.wiki_sqlite_search import remove_doc_from_index
+	from wiki.frappe_wiki.doctype.wiki_document.wiki_sqlite_search import remove_docs_from_index
 
 	if doc.has_value_changed("is_published") and not doc.is_published:
 		# The index lives in a separate SQLite file, outside this transaction.
 		# Deferring until after commit keeps the row when the save rolls back;
 		# on rollback the callback queue is discarded.
 		docname = doc.name
-		frappe.db.after_commit.add(lambda: remove_doc_from_index(docname))
+		frappe.db.after_commit.add(lambda: remove_docs_from_index([docname]))
 
 
 def stamp_wiki_space(doc):
@@ -1306,6 +1368,75 @@ def stamp_wiki_space_subtree(root_doc_name):
 	for name in names:
 		frappe.db.set_value("Wiki Document", name, "wiki_space", space_name, update_modified=False)
 	return space_name
+
+
+def lock_wiki_tree() -> None:
+	see_latest_rows_after_lock_wait()
+	frappe.db.get_value("DocType", "Wiki Document", "name", for_update=True)
+
+
+def rebuild_space_nested_set(space_name: str) -> None:
+	"""Renumber one space's lft/rgt from parent links, after writes under `defer_wiki_nested_set`.
+
+	Frappe's rebuild_tree renumbers every space in the table. Here only this
+	space is renumbered, and the spaces after it shift by its change in size.
+	"""
+	WikiDocument = frappe.qb.DocType("Wiki Document")
+	root_group = frappe.db.get_value("Wiki Space", space_name, "root_group")
+	# Locks the root row, so a concurrent insert in an earlier space cannot shift this space mid-rebuild.
+	root_lft, root_rgt = frappe.db.get_value("Wiki Document", root_group, ["lft", "rgt"], for_update=True)
+
+	# Pages added or moved in during the bulk write have no lft in range yet, but carry the space stamp.
+	rows = (
+		frappe.qb.from_(WikiDocument)
+		.select(
+			WikiDocument.name,
+			WikiDocument.parent_wiki_document,
+			WikiDocument.old_parent,
+			WikiDocument.sort_order,
+			WikiDocument.lft,
+			WikiDocument.rgt,
+		)
+		.where(WikiDocument.lft.between(root_lft, root_rgt) | (WikiDocument.wiki_space == space_name))
+		.for_update()
+		.run(as_dict=True)
+	)
+	children = {}
+	for row in sorted(rows, key=lambda row: (row.sort_order or 0, row.name)):
+		children.setdefault(row.parent_wiki_document, []).append(row)
+
+	numbers = {}
+	new_root_rgt = _number_subtree(root_group, root_lft, children, numbers)
+
+	updates = {}
+	for row in rows:
+		if row.name not in numbers:
+			continue
+		# update_nsm keeps old_parent equal to the parent; a stale one turns the next save into a move.
+		new = {**numbers[row.name], "old_parent": row.parent_wiki_document or ""}
+		current = {"lft": row.lft, "rgt": row.rgt, "old_parent": row.old_parent or ""}
+		# A page moved in from a later space is about to be shifted, so its current lft is no guide.
+		if row.lft > root_rgt or current != new:
+			updates[row.name] = new
+
+	if shift := new_root_rgt - root_rgt:
+		(
+			frappe.qb.update(WikiDocument)
+			.set(WikiDocument.lft, WikiDocument.lft + shift)
+			.set(WikiDocument.rgt, WikiDocument.rgt + shift)
+			.where(WikiDocument.lft > root_rgt)
+			.run()
+		)
+	frappe.db.bulk_update("Wiki Document", updates, update_modified=False)
+	frappe.clear_document_cache("Wiki Document")
+
+
+def _number_subtree(name: str, left: int, children: dict, numbers: dict) -> int:
+	right = left + 1
+	for child in children.get(name, []):
+		right = _number_subtree(child.name, right, children, numbers) + 1
+	numbers[name] = {"lft": left, "rgt": right}
+	return right
 
 
 def on_wiki_document_trash(doc, method):

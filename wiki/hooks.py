@@ -10,7 +10,7 @@ app_license = "MIT"
 add_to_apps_screen = [
 	{
 		"name": "wiki",
-		"logo": "/assets/wiki/images/wiki-logo.png",
+		"logo": "/assets/wiki/images/frappe-wiki-logo.svg",
 		"title": "Wiki",
 		"route": "/desk/wiki",
 		"has_permission": "wiki.utils.check_app_permission",
@@ -125,7 +125,7 @@ has_permission = {
 # Hook on document methods and events
 
 doc_events = {
-	"User": {"after_insert": "wiki.utils.add_wiki_user_role"},
+	"User": {"before_insert": "wiki.utils.add_wiki_user_role"},
 	"Wiki Document": {
 		"on_update": "wiki.frappe_wiki.doctype.wiki_document.wiki_document.on_wiki_document_update",
 		"on_trash": "wiki.frappe_wiki.doctype.wiki_document.wiki_document.on_wiki_document_trash",
@@ -136,7 +136,15 @@ doc_events = {
 		"on_update": "wiki.wiki.crawler_cache.clear_crawler_cache",
 		"on_trash": "wiki.wiki.crawler_cache.clear_crawler_cache",
 	},
+	"Translation": {
+		"on_update": "wiki.translation.clear_translation_version",
+		"on_trash": "wiki.translation.clear_translation_version",
+	},
 }
+
+clear_cache = "wiki.translation.clear_translation_version"
+
+after_request = ["wiki.translation.set_cache_headers"]
 
 # The cached sitemap also lists the site's other pages (Builder, Web Page, ...),
 # which change without touching the wiki but always clear the website cache.
@@ -213,3 +221,7 @@ scheduler_events = {
 website_route_rules = [
 	{"from_route": "/wiki-app/<path:app_path>", "to_route": "wiki-app"},
 ]
+
+# Expose method source code through the API discovery endpoints. Safe for open
+# source apps and helps API clients understand what a method does.
+expose_discovery_source = True

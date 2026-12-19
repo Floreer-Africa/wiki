@@ -15,10 +15,12 @@ real auth (TB4) can be slotted in without touching the merge logic.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import posixpath
 import re
 from collections import defaultdict
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import frappe
@@ -32,15 +34,16 @@ from wiki.api.wiki_space import lock_wiki_space
 from wiki.frappe_wiki.doctype.wiki_change_request.wiki_change_request import (
 	_apply_merge_changes_only,
 	_classify_changes,
-	_find_changed_keys,
 )
 from wiki.frappe_wiki.doctype.wiki_revision.wiki_revision import (
+	changed_doc_keys,
+	create_revision,
 	create_revision_from_live_tree,
-	get_or_create_content_blob,
+	get_or_create_content_blobs,
 	get_revision_item_map,
-	recompute_revision_hashes,
 )
 from wiki.telemetry import capture, error_kind
+from wiki.wiki.doctype.wiki_space.wiki_space import space_name_from_route
 
 GITHUB_API = "https://api.github.com"
 MARKDOWN_EXTENSIONS = (".md", ".mdx")
@@ -59,6 +62,10 @@ FRONT_MATTER_PATTERN = re.compile(r"^﻿?---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[
 # Markdown image: ![alt](src "optional title"). Groups: 1=prefix "![alt](",
 # 2=src (optionally <>-wrapped), 3=optional title, 4=closing ")".
 MD_IMAGE_PATTERN = re.compile(r"(!\[[^\]]*\]\(\s*)(<[^>]+>|[^)\s]+)(\s+[^)]*)?(\))")
+# HTML image tags, such as the <source>/<img> pair in a light/dark <picture>, and the
+# src/srcset attributes inside one. Groups: 1=prefix up to the quote, 2=quote, 3=value.
+HTML_IMAGE_TAG_PATTERN = re.compile(r"<(?:img|source)\b[^>]*>", re.IGNORECASE)
+HTML_IMAGE_ATTR_PATTERN = re.compile(r"""(\s(?:src|srcset)\s*=\s*)(["'])(.*?)\2""", re.IGNORECASE | re.DOTALL)
 # Markdown link: [text](url "title"). Same groups as the image pattern, but the
 # negative lookbehind on "!" excludes images (already handled separately).
 MD_LINK_PATTERN = re.compile(r"(?<!!)(\[[^\]]*\]\(\s*)(<[^>]+>|[^)\s]+)(\s+[^)]*)?(\))")
@@ -88,7 +95,62 @@ def _github_headers(token: str | None) -> dict[str, str]:
 	return headers
 
 
-def _fetch_head_sha(repo: str, branch: str, token: str | None = None) -> str:
+class LocalFolder:
+	"""A docs folder on disk, read the way the sync reads a GitHub tree, to preview docs before a push.
+
+	Blob SHAs are git's blob hashes, so an unchanged image keeps its SHA and reuses its imported File.
+	Paths start with ``docs_subdir``, as they do in the repository, so a space that also syncs from
+	GitHub matches the same pages.
+	"""
+
+	def __init__(self, path: str | Path, docs_subdir: str | None = None):
+		self.path = Path(path).resolve()
+		self.docs_subdir = PurePosixPath((docs_subdir or "").strip("/"))
+		if not self.path.is_dir():
+			frappe.throw(_("{0} is not a folder.").format(self.path))
+		self.paths_by_sha: dict[str, Path] = {}
+
+	def files(self) -> list[Path]:
+		"""Every file, skipping hidden folders such as .git (hidden files such as .wiki.yml stay)."""
+		return sorted(
+			file
+			for file in self.path.rglob("*")
+			if file.is_file()
+			and not any(part.startswith(".") for part in file.relative_to(self.path).parts[:-1])
+		)
+
+	def get_stamp(self) -> tuple:
+		"""Path, size and modification time of every file: cheap to compare between polls."""
+		return tuple((str(file), file.stat().st_size, file.stat().st_mtime_ns) for file in self.files())
+
+	def get_tree(self) -> list[dict[str, Any]]:
+		entries, folders = [], set()
+		self.paths_by_sha = {}
+		for file in self.files():
+			relative = self.docs_subdir / file.relative_to(self.path).as_posix()
+			for parent in reversed(relative.parents[:-1]):
+				if parent not in folders:
+					folders.add(parent)
+					entries.append({"path": parent.as_posix(), "type": "tree", "sha": ""})
+			content = file.read_bytes()
+			sha = hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+			self.paths_by_sha[sha] = file
+			entries.append({"path": relative.as_posix(), "type": "blob", "sha": sha})
+		return entries
+
+	@property
+	def head_sha(self) -> str:
+		"""One hash of every path and blob SHA, standing in for the commit SHA."""
+		listing = "\n".join(f"{entry['path']} {entry['sha']}" for entry in self.get_tree())
+		return hashlib.sha1(listing.encode()).hexdigest()
+
+	def get_blob_bytes(self, sha: str) -> bytes:
+		return self.paths_by_sha[sha].read_bytes()
+
+
+def _fetch_head_sha(repo: str | LocalFolder, branch: str, token: str | None = None) -> str:
+	if isinstance(repo, LocalFolder):
+		return repo.head_sha
 	resp = requests.get(
 		f"{GITHUB_API}/repos/{repo}/git/ref/heads/{branch}",
 		headers=_github_headers(token),
@@ -98,7 +160,9 @@ def _fetch_head_sha(repo: str, branch: str, token: str | None = None) -> str:
 	return resp.json()["object"]["sha"]
 
 
-def _fetch_tree(repo: str, ref: str, token: str | None = None) -> list[dict[str, Any]]:
+def _fetch_tree(repo: str | LocalFolder, ref: str, token: str | None = None) -> list[dict[str, Any]]:
+	if isinstance(repo, LocalFolder):
+		return repo.get_tree()
 	resp = requests.get(
 		f"{GITHUB_API}/repos/{repo}/git/trees/{ref}?recursive=1",
 		headers=_github_headers(token),
@@ -116,7 +180,9 @@ def _fetch_tree(repo: str, ref: str, token: str | None = None) -> list[dict[str,
 	return data.get("tree", [])
 
 
-def _fetch_blob(repo: str, sha: str, token: str | None = None) -> str:
+def _fetch_blob(repo: str | LocalFolder, sha: str, token: str | None = None) -> str:
+	if isinstance(repo, LocalFolder):
+		return repo.get_blob_bytes(sha).decode("utf-8")
 	resp = requests.get(
 		f"{GITHUB_API}/repos/{repo}/git/blobs/{sha}",
 		headers=_github_headers(token),
@@ -129,8 +195,10 @@ def _fetch_blob(repo: str, sha: str, token: str | None = None) -> str:
 	return data.get("content") or ""
 
 
-def _fetch_blob_bytes(repo: str, sha: str, token: str | None = None) -> bytes:
+def _fetch_blob_bytes(repo: str | LocalFolder, sha: str, token: str | None = None) -> bytes:
 	"""Fetch a raw (binary) blob — for images, which must not be utf-8 decoded."""
+	if isinstance(repo, LocalFolder):
+		return repo.get_blob_bytes(sha)
 	resp = requests.get(
 		f"{GITHUB_API}/repos/{repo}/git/blobs/{sha}",
 		headers=_github_headers(token),
@@ -205,6 +273,31 @@ def _import_repo_image(
 	return file_doc.file_url
 
 
+def _delete_unused_images(space: frappe.Document) -> None:
+	"""Delete the space's imported repo images that no page in the space links to any more."""
+	root_lft, root_rgt = frappe.db.get_value("Wiki Document", space.root_group, ["lft", "rgt"])
+	contents = frappe.get_all(
+		"Wiki Document",
+		filters=[["lft", ">=", root_lft], ["rgt", "<=", root_rgt]],
+		pluck="content",
+		limit=0,
+	)
+	used = "\n".join(content or "" for content in contents)
+	images = frappe.get_all(
+		"File",
+		filters={
+			"attached_to_doctype": "Wiki Space",
+			"attached_to_name": space.name,
+			"file_name": ["like", "gitimg-%"],
+		},
+		fields=["name", "file_url"],
+		limit=0,
+	)
+	for image in images:
+		if image.file_url not in used:
+			frappe.delete_doc("File", image.name, ignore_permissions=True)
+
+
 def _rewrite_image_links(
 	content: str,
 	source_path: str,
@@ -213,37 +306,55 @@ def _rewrite_image_links(
 	space: frappe.Document | None,
 	token: str | None = None,
 ) -> str:
-	"""Rewrite repo-relative Markdown image links to imported ``/files/…`` URLs.
+	"""Rewrite repo-relative image links to imported ``/files/…`` URLs.
 
-	Each ``![alt](src)`` whose ``src`` resolves (relative to the source file's
-	directory) to an image blob in the repo tree is imported and the link
-	rewritten in place — *before* the content is hashed into a blob, so the
-	deduped blob already carries final, stable URLs. ``space=None`` (pure
-	inference, no sync target) is a no-op.
+	Covers Markdown ``![alt](src)`` and the ``src``/``srcset`` of HTML ``<img>`` and
+	``<source>`` tags, which is how a ``<picture>`` gives an image a dark version.
+	Each path that resolves (relative to the source file's directory) to an image
+	blob in the repo tree is imported and rewritten in place — *before* the content
+	is hashed into a blob, so the deduped blob already carries final, stable URLs.
+	``space=None`` (pure inference, no sync target) is a no-op.
 	"""
 	if not content or not space or not source_path:
 		return content
 
 	base_dir = posixpath.dirname(source_path)
 
-	def repl(match: re.Match) -> str:
-		raw = match.group(2)
-		src = raw.strip("<>").strip()
+	def imported_url(src: str) -> str | None:
 		if not _is_repo_relative(src):
-			return match.group(0)
+			return None
 		resolved = posixpath.normpath(posixpath.join(base_dir, src))
 		# A "../" that climbs above the repo root can't be in the tree.
 		if resolved.startswith("..") or not resolved.lower().endswith(IMAGE_EXTENSIONS):
-			return match.group(0)
+			return None
 		blob_sha = sha_by_path.get(resolved)
 		if not blob_sha:
-			return match.group(0)
-		url = _import_repo_image(space, resolved, blob_sha, repo, token)
+			return None
+		return _import_repo_image(space, resolved, blob_sha, repo, token)
+
+	def markdown_image(match: re.Match) -> str:
+		url = imported_url(match.group(2).strip("<>").strip())
 		if not url:
 			return match.group(0)
 		return f"{match.group(1)}{url}{match.group(3) or ''}{match.group(4)}"
 
-	return MD_IMAGE_PATTERN.sub(repl, content)
+	def html_attribute(match: re.Match) -> str:
+		# A srcset holds comma-separated candidates, each a URL and an optional descriptor.
+		candidates, changed = [], False
+		for candidate in match.group(3).split(","):
+			src, _, descriptor = candidate.strip().partition(" ")
+			url = imported_url(src)
+			changed = changed or bool(url)
+			candidates.append(f"{url} {descriptor}".strip() if url else candidate.strip())
+		if not changed:
+			return match.group(0)
+		return f"{match.group(1)}{match.group(2)}{', '.join(candidates)}{match.group(2)}"
+
+	def html_tag(match: re.Match) -> str:
+		return HTML_IMAGE_ATTR_PATTERN.sub(html_attribute, match.group(0))
+
+	content = MD_IMAGE_PATTERN.sub(markdown_image, content)
+	return HTML_IMAGE_TAG_PATTERN.sub(html_tag, content)
 
 
 def get_link_targets(src_to_route: dict[str, str]) -> dict[str, str]:
@@ -789,6 +900,7 @@ def _sync_to_live(
 	nodes: list[dict[str, Any]],
 	root_content: str | None,
 	root_source_path: str | None = None,
+	source_commit: str | None = None,
 ) -> dict[str, int]:
 	"""Build a target revision from inferred nodes and apply it to the live tree.
 
@@ -796,7 +908,9 @@ def _sync_to_live(
 	apply produced, so the caller can record them on the sync log.
 	"""
 	space = lock_wiki_space(space.name)
-	live_revision = create_revision_from_live_tree(space.name, message="git-sync: live snapshot")
+	live_revision = create_revision_from_live_tree(
+		space.name, message="git-sync: live snapshot", parent_revision=space.main_revision
+	)
 	prev_items = get_revision_item_map(live_revision.name)
 
 	root_doc_key = frappe.db.get_value("Wiki Document", space.root_group, "doc_key")
@@ -895,60 +1009,51 @@ def _sync_to_live(
 		for index, node in enumerate(group):
 			node["sort_order"] = index
 
-	target = frappe.new_doc("Wiki Revision")
-	target.wiki_space = space.name
-	target.message = "git-sync: repo snapshot"
-	target.is_merge = 1
-	target.is_working = 0
-	target.created_by = frappe.session.user
-	target.created_at = now_datetime()
-	target.insert(ignore_permissions=True)
-
-	def add_item(doc_key, title, slug, route, is_group, is_published, parent_key, order_index, content):
-		item = frappe.new_doc("Wiki Revision Item")
-		item.revision = target.name
-		item.doc_key = doc_key
-		item.title = title
-		item.slug = slug
-		item.route = route
-		item.is_group = is_group
-		item.is_published = is_published
-		item.is_external_link = 0
-		item.parent_key = parent_key
-		item.order_index = order_index or 0
-		item.content_blob = get_or_create_content_blob(content or "")
-		item.is_deleted = 0
-		item.insert(ignore_permissions=True)
-
-	# Root group is mirrored unchanged unless the repo root carries a landing file.
+	items = []
 	if root_prev:
-		add_item(
-			root_doc_key,
-			root_prev.get("title"),
-			root_prev.get("slug"),
-			root_prev.get("route"),
-			1,
-			root_prev.get("is_published"),
-			None,
-			root_prev.get("order_index"),
-			root_content if root_content is not None else _blob_content(root_prev),
+		# Root group is mirrored unchanged unless the repo root carries a landing file.
+		items.append(
+			{
+				**root_prev,
+				"is_group": 1,
+				"parent_key": None,
+				"content": root_content if root_content is not None else _blob_content(root_prev),
+			}
 		)
-
 	for node in nodes:
 		key = node["doc_key"]
-		add_item(
-			key,
-			node["title"],
-			slug_for[key],
-			route_for[key],
-			node["is_group"],
-			node.get("is_published", 1),
-			node["parent_key"],
-			node["sort_order"],
-			node["content"],
+		items.append(
+			{
+				"doc_key": key,
+				"title": node["title"],
+				"slug": slug_for[key],
+				"route": route_for[key],
+				"is_group": node["is_group"],
+				"is_published": node.get("is_published", 1),
+				"parent_key": node["parent_key"],
+				"order_index": node["sort_order"],
+				"content": node["content"],
+			}
 		)
-
-	recompute_revision_hashes(target.name)
+	blobs = get_or_create_content_blobs(item["content"] or "" for item in items)
+	target = create_revision(
+		space.name,
+		{
+			item["doc_key"]: {
+				**item,
+				"is_tab": 0,
+				"tab_icon": None,
+				"is_external_link": 0,
+				"external_url": None,
+				"content_blob": blobs[item["content"] or ""],
+			}
+			for item in items
+		},
+		live_revision.name,
+		message="git-sync: repo snapshot",
+		source_commit=source_commit,
+		is_merge=1,
+	)
 
 	counts = _diff_counts(prev_items, get_revision_item_map(target.name))
 
@@ -991,7 +1096,7 @@ def _diff_counts(
 	actually applies. A re-parented page (changed ``parent_key``) is a *move*; any
 	other structural or content edit is an *update*.
 	"""
-	changed = _find_changed_keys(prev_items, new_items)
+	changed = changed_doc_keys(prev_items, new_items)
 	content_only, structural, added, deleted = _classify_changes(prev_items, new_items, changed)
 	moved = {
 		k for k in structural if (prev_items.get(k) or {}).get("parent_key") != new_items[k].get("parent_key")
@@ -1007,8 +1112,10 @@ def _diff_counts(
 # --------------------------------------------------------------------------- #
 # Entry point (enqueued by Wiki Space.sync_now)
 # --------------------------------------------------------------------------- #
-def sync_space(space_name: str, token: str | None = None, trigger: str = "Manual") -> None:
-	"""Sync one git-synced Wiki Space from its GitHub repo. Safe to enqueue.
+def sync_space(
+	space_name: str, token: str | None = None, trigger: str = "Manual", folder: LocalFolder | None = None
+) -> None:
+	"""Sync one git-synced Wiki Space from its GitHub repo, or from ``folder`` on disk. Safe to enqueue.
 
 	``trigger`` records what kicked the run (``Manual`` button vs ``Webhook`` push)
 	so the sync log surfaces real-time delivery.
@@ -1019,7 +1126,7 @@ def sync_space(space_name: str, token: str | None = None, trigger: str = "Manual
 
 	log_name = _start_sync_log(space_name, trigger)
 
-	if not space.repo_full_name or not space.branch:
+	if not folder and (not space.repo_full_name or not space.branch):
 		message = _("Repository and branch are required for git sync.")
 		_record_error(space_name, message)
 		_finalize_sync_log(log_name, "Error", error=message)
@@ -1032,29 +1139,31 @@ def sync_space(space_name: str, token: str | None = None, trigger: str = "Manual
 
 	try:
 		# Private repos: mint a short-lived installation token on demand (never stored).
-		if token is None and space.github_installation_id:
+		if token is None and not folder and space.github_installation_id:
 			from wiki.api.github import installation_access_token
 
 			token = installation_access_token(space.github_installation_id)
 
-		head_sha = _fetch_head_sha(space.repo_full_name, space.branch, token)
+		repo = folder or space.repo_full_name
+		head_sha = _fetch_head_sha(repo, space.branch, token)
 		if head_sha and head_sha == space.last_synced_commit_sha:
 			_record_success(space_name, head_sha)
 			_finalize_sync_log(log_name, "No Change", commit_sha=head_sha)
 			return
 
-		tree = _fetch_tree(space.repo_full_name, head_sha, token)
-		config = load_wiki_config(space.repo_full_name, tree, space.docs_subdir, token)
+		tree = _fetch_tree(repo, head_sha, token)
+		config = load_wiki_config(repo, tree, space.docs_subdir, token)
 		_record_config(space_name, config)
 		if config and config.get("sidebar"):
 			nodes, root_content, _root_landing = build_nodes_from_config(
-				space.repo_full_name, tree, config, space.docs_subdir, token, space=space
+				repo, tree, config, space.docs_subdir, token, space=space
 			)
 		else:
 			nodes, root_content, _root_landing = build_nodes(
-				space.repo_full_name, tree, space.docs_subdir, token, space=space
+				repo, tree, space.docs_subdir, token, space=space
 			)
-		counts = _sync_to_live(space, nodes, root_content, _root_landing)
+		counts = _sync_to_live(space, nodes, root_content, _root_landing, head_sha)
+		_delete_unused_images(space)
 		_record_success(space_name, head_sha)
 		_finalize_sync_log(log_name, "Success", commit_sha=head_sha, counts=counts)
 	except Exception as exception:
@@ -1067,6 +1176,44 @@ def sync_space(space_name: str, token: str | None = None, trigger: str = "Manual
 		_finalize_sync_log(log_name, "Error", error=error)
 
 
+def preview_local_docs(path: str | Path, route: str, space_name: str | None = None) -> frappe.Document:
+	"""Sync a docs folder on disk into the git-synced space at ``route``, creating the space if needed.
+
+	Developer mode only: it is for authors who want to see their docs before they push.
+	"""
+	if not frappe.conf.developer_mode:
+		frappe.throw(_("Previewing local docs needs developer mode."))
+
+	docs_subdir = frappe.db.get_value("Wiki Space", {"route": route.strip("/")}, "docs_subdir")
+	folder = LocalFolder(path, docs_subdir)
+	space = get_local_preview_space(route, space_name)
+	sync_space(space.name, trigger="Local", folder=folder)
+	space.reload()
+	return space
+
+
+def get_local_preview_space(route: str, space_name: str | None = None) -> frappe.Document:
+	"""The git-synced space at ``route``. A new one is created when the route is free."""
+	route = route.strip("/")
+	existing = frappe.db.get_value("Wiki Space", {"route": route}, ["name", "git_synced"], as_dict=True)
+	if existing and not existing.git_synced:
+		frappe.throw(
+			_("The space at /{0} is not git-synced, so a preview cannot replace its pages.").format(route)
+		)
+	if existing:
+		return frappe.get_doc("Wiki Space", existing.name)
+
+	return frappe.get_doc(
+		{
+			"doctype": "Wiki Space",
+			"space_name": space_name or space_name_from_route(route),
+			"route": route,
+			"git_synced": 1,
+			"is_published": 1,
+		}
+	).insert()
+
+
 def _publish_sync_status(space_name: str, status: str, after_commit: bool = True) -> None:
 	"""Broadcast a sync state change so open clients update live (no polling).
 
@@ -1076,7 +1223,7 @@ def _publish_sync_status(space_name: str, status: str, after_commit: bool = True
 	# Intentionally site-wide (no room): any user viewing the space — and
 	# webhook-triggered syncs that carry no client/user context — must receive it.
 	# The payload is non-sensitive (just the space name + status).
-	# nosemgrep: frappe-semgrep-rules.rules.frappe-realtime-pick-room
+	# nosemgrep: frappe-realtime-pick-room
 	frappe.publish_realtime(
 		"wiki_git_sync_update",
 		{"space": space_name, "status": status},
