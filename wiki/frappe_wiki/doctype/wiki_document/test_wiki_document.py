@@ -27,6 +27,7 @@ from wiki.frappe_wiki.doctype.wiki_document.wiki_document import (
 	clear_wiki_tree_cache,
 	download_pdf,
 	get_landing_redirect_for_route,
+	get_last_editor,
 	get_page_html,
 	get_public_wiki_tree,
 	get_rendered_content,
@@ -35,7 +36,7 @@ from wiki.frappe_wiki.doctype.wiki_document.wiki_document import (
 	touch_space_last_edited,
 )
 from wiki.tests import WikiTestCase as IntegrationTestCase
-from wiki.tests.factory import WikiFixtureMixin, make_document, make_space
+from wiki.tests.factory import WikiFixtureMixin, make_document, make_space, make_user
 from wiki.wiki.markdown import render_markdown, render_markdown_with_toc
 
 # On IntegrationTestCase, the doctype test records and all
@@ -91,12 +92,7 @@ def make_wiki_user(role):
 	if not frappe.db.exists("Role", role):
 		frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0}).insert()
 	email = f"{frappe.scrub(role).strip('_')}@example.com"
-	if not frappe.db.exists("User", email):
-		frappe.get_doc(
-			{"doctype": "User", "email": email, "first_name": "Meta", "send_welcome_email": 0}
-		).insert()
-	frappe.get_doc("User", email).add_roles("Wiki User", role)
-	return email
+	return make_user(email, "Wiki User", role, first_name="Meta").name
 
 
 class WikiDocumentTestBase(WikiFixtureMixin, IntegrationTestCase):
@@ -1033,6 +1029,36 @@ class TestGetPageHtml(WikiDocumentTestBase):
 		frappe.set_user(outsider)
 		with self.assertRaises(frappe.PermissionError):
 			get_page_html(doc.name)
+
+
+class TestGetLastEditor(WikiDocumentTestBase):
+	def test_names_the_last_editor(self):
+		space = create_test_wiki_space(
+			self, "Editor Space", f"last-editor-{frappe.generate_hash(length=6)}", None
+		)
+		doc = create_test_wiki_document(self, "Edited Page", parent=space.root_group)
+		editor = make_user("last-editor@example.com", "Wiki User", first_name="Edna")
+		frappe.db.set_value("Wiki Document", doc.name, "modified_by", editor.name, update_modified=False)
+		frappe.clear_document_cache("Wiki Document", doc.name)
+
+		self.assertEqual(get_last_editor(doc.name)["full_name"], "Edna")
+
+	def test_outsider_is_refused(self):
+		make_wiki_user("_Test Last Editor Other")
+		outsider = make_wiki_user("_Test Last Editor Outsider")
+		space = create_test_wiki_space(
+			self,
+			"Closed Editor Space",
+			f"closed-editor-{frappe.generate_hash(length=6)}",
+			None,
+			roles=[("_Test Last Editor Other", "Read")],
+		)
+		doc = create_test_wiki_document(self, "Closed Edited Page", parent=space.root_group)
+		self.addCleanup(frappe.set_user, "Administrator")
+
+		frappe.set_user(outsider)
+		with self.assertRaises(frappe.PermissionError):
+			get_last_editor(doc.name)
 
 
 class TestGetWebContextBreadcrumbs(WikiDocumentTestBase):
@@ -2380,13 +2406,15 @@ class TestRenderedPageActions(WikiDocumentTestBase):
 		self.assertEqual(response.status_code, 200)
 		return response.get_data(as_text=True)
 
-	def test_download_action_shown_by_default(self):
+	def test_download_actions_shown_by_default(self):
 		html = self._render_public_page("pdf-on")
-		self.assertIn("downloadPage().finally", html)
+		self.assertIn("downloadPage().then", html)
+		self.assertIn("downloadSpace().then", html)
 
-	def test_download_action_hidden_when_space_turns_it_off(self):
+	def test_download_actions_hidden_when_space_turns_it_off(self):
 		html = self._render_public_page("pdf-off", allow_pdf_download=0)
-		self.assertNotIn("downloadPage().finally", html)
+		self.assertNotIn("downloadPage().then", html)
+		self.assertNotIn("downloadSpace().then", html)
 
 
 def _site_sitemap_module() -> str:
@@ -3136,6 +3164,17 @@ class TestSpaceRouteRename(WikiDocumentTestBase):
 				page.name: f"{new_route}/group/page",
 			},
 		)
+
+	def test_update_routes_refreshes_cached_pages(self):
+		old_route = f"ur-{frappe.generate_hash(length=6)}"
+		space = create_test_wiki_space(self, f"Space {old_route}", old_route, None)
+		page = create_test_wiki_document(self, "Page", parent=space.root_group, slug="page")
+		frappe.get_cached_doc("Wiki Document", page.name)
+
+		space.reload()
+		space.update_routes(f"{old_route}-renamed")
+
+		self.assertEqual(frappe.get_cached_doc("Wiki Document", page.name).route, f"{old_route}-renamed/page")
 
 
 class TestSpaceUrlFirstPage(WikiDocumentTestBase):
@@ -4267,3 +4306,24 @@ def oklch_to_hex(value: str) -> str:
 		return f"{round(srgb * 255):02x}"
 
 	return "#" + "".join(encode(channel) for channel in linear)
+
+
+class TestExpandedGroups(unittest.TestCase):
+	TREE: typing.ClassVar[list] = [
+		{"name": "servers", "is_group": 1, "children": [{"name": "nested", "is_group": 1, "children": []}]},
+		{"name": "home", "is_group": 0},
+	]
+
+	def get_groups(self, config):
+		from wiki.frappe_wiki.doctype.wiki_document.wiki_document import get_expanded_groups
+
+		return get_expanded_groups(
+			SimpleNamespace(wiki_config=json.dumps(config) if config else ""), self.TREE
+		)
+
+	def test_expand_sidebar_opens_every_group(self):
+		self.assertEqual(self.get_groups({"expand_sidebar": True, "sidebar": []}), {"servers", "nested"})
+
+	def test_groups_stay_closed_without_the_key(self):
+		self.assertEqual(self.get_groups({"sidebar": []}), set())
+		self.assertEqual(self.get_groups(None), set())

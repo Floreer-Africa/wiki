@@ -2,9 +2,13 @@ import json
 import os
 import re
 from functools import lru_cache
+from inspect import signature
 
 import frappe
 from frappe.core.doctype.file.utils import get_content_hash
+
+# Frappe v17 requires rate_limit=None on an unlimited guest method. Before v15.131.0 and v16.66.0 it is a TypeError.
+NO_RATE_LIMIT = {"rate_limit": None} if "rate_limit" in signature(frappe.whitelist).parameters else {}
 
 # Baked-in `lucide-hash` markup, used when the icon isn't in the generated table
 # AND `lucide-hash` itself is somehow absent (missing/empty JSON at runtime). This
@@ -82,17 +86,13 @@ def fingerprint_js_url() -> str:
 	return "https://openfpcdn.io/fingerprintjs/v3"
 
 
+WIKI_APP_ROLES = frozenset(("Wiki User", "Wiki Manager", "System Manager"))
+
+
 def check_app_permission():
-	"""Check if user has permission to access the app (for showing the app on app screen)"""
-
-	if frappe.session.user == "Administrator":
-		return True
-
-	roles = frappe.get_roles()
-	if "Wiki Manager" in roles:
-		return True
-
-	return False
+	if frappe.get_cached_value("User", frappe.session.user, "user_type") == "Website User":
+		return False
+	return bool(WIKI_APP_ROLES.intersection(frappe.get_roles()))
 
 
 def add_wiki_user_role(doc, event=None):
@@ -196,3 +196,24 @@ def see_latest_rows_after_lock_wait() -> None:
 		return
 	if frappe.db.sql("show variables like 'innodb_snapshot_isolation'"):
 		frappe.db.sql("set session innodb_snapshot_isolation = off")
+
+
+def user_cards(users: set[str]) -> dict[str, dict[str, str | None]]:
+	"""Name and image for each user, falling back to the user ID for one that is gone."""
+	if not users:
+		return {}
+	found = {
+		user.name: user
+		for user in frappe.get_all(
+			"User",
+			filters={"name": ("in", list(users))},
+			fields=["name", "full_name", "user_image"],
+		)
+	}
+	return {
+		user: {
+			"full_name": (found.get(user) or {}).get("full_name") or user,
+			"image": (found.get(user) or {}).get("user_image"),
+		}
+		for user in users
+	}

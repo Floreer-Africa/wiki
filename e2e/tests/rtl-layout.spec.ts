@@ -1,6 +1,6 @@
 import type { APIRequestContext, Browser, Locator } from '@playwright/test';
 import { expect, test } from '../fixtures';
-import { callMethod, createDoc } from '../helpers/frappe';
+import { callMethod, createDoc, getList } from '../helpers/frappe';
 
 /**
  * Right-to-left layout (#848).
@@ -166,6 +166,26 @@ test('an Arabic user reads English names with numbers in their written order', a
 	await context.close();
 });
 
+test('an Arabic user reads an untranslated sentence with its period last', async ({
+	browser,
+	baseURL,
+	request,
+	wiki,
+}) => {
+	const space = await wiki.space();
+	const context = await signInAsArabicUser(browser, request, baseURL);
+	const page = await context.newPage();
+
+	await page.goto(space.url());
+
+	await expectReadsLeftToRight(
+		page.getByText("This space doesn't have any pages yet."),
+		'This',
+		'.',
+	);
+	await context.close();
+});
+
 test('an Arabic guest reads a right-to-left page', async ({
 	browser,
 	baseURL,
@@ -222,6 +242,18 @@ test('an Arabic user edits in a right-to-left app', async ({
 	// reka-ui's ScrollArea wraps the editor and defaults to ltr without a ConfigProvider.
 	await expect(content).toHaveCSS('direction', 'rtl');
 	await expect(content.locator('pre')).toHaveCSS('direction', 'ltr');
+
+	await page.goto(`${space.url('page', space.page('Start').name)}?edit=1`);
+	await expect
+		.poll(async () => {
+			const [changeRequest] = await getList<{ title: string }>(
+				request,
+				'Wiki Change Request',
+				{ fields: ['title'], filters: { wiki_space: space.name } },
+			);
+			return changeRequest?.title;
+		})
+		.toMatch(/^Edit Start in [^\u200E]+$/);
 	await context.close();
 });
 
@@ -240,4 +272,41 @@ test('an English reader keeps the left-to-right layout', async ({
 		'direction',
 		'ltr',
 	);
+});
+
+test('a long Arabic space name keeps its letters whole and still truncates', async ({
+	browser,
+	baseURL,
+	request,
+	wiki,
+}) => {
+	const spaceName = `إِلْغَاءُ دَلِيلِ المُسْتَخْدِمِ وَالإِعْدَادَاتِ الطَّوِيلَةِ ${Date.now().toString(36)}`;
+	await wiki.space({ space_name: spaceName });
+	const context = await signInAsArabicUser(browser, request, baseURL);
+	const page = await context.newPage();
+	await page.setViewportSize({ width: 1280, height: 900 });
+
+	await page.goto('/wiki-app');
+
+	const label = page
+		.locator('[data-slot="sidebar"]')
+		.getByRole('link', { name: spaceName })
+		.locator('.truncate');
+	// Arabic fallback fonts reach past the 1.15 line box, so only the inline axis may clip (#1024).
+	await expect(label).toHaveCSS('overflow-x', 'clip');
+	await expect(label).toHaveCSS('overflow-y', 'visible');
+	await expect(label).toHaveCSS('text-overflow', 'ellipsis');
+	const fit = await label.evaluate((element) => {
+		const box = element.getBoundingClientRect();
+		const row = element.closest('a')?.getBoundingClientRect();
+		const text = document.createRange();
+		text.selectNodeContents(element);
+		return {
+			insideRow: !!row && box.left >= row.left && box.right <= row.right,
+			truncated:
+				box.width > 0 && text.getBoundingClientRect().width > box.width,
+		};
+	});
+	expect(fit).toEqual({ insideRow: true, truncated: true });
+	await context.close();
 });
