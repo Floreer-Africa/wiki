@@ -1,6 +1,12 @@
 # Copyright (c) 2026, Frappe and Contributors
 # See license.txt
 
+import os
+import tempfile
+import threading
+from unittest.mock import patch
+
+import duckdb
 import frappe
 from frappe.utils import getdate
 
@@ -191,3 +197,49 @@ class TestAnalyticsStore(IntegrationTestCase):
 		store.rebuild()
 
 		self.assertEqual(store.totals(*MARCH, ("store/b",))[0], 1)
+
+	def test_readers_in_parallel_threads_create_a_missing_file_once(self):
+		errors = []
+		with tempfile.TemporaryDirectory() as folder:
+			path = os.path.join(folder, "analytics.duckdb")
+			start = threading.Barrier(8)
+
+			def read():
+				start.wait()
+				try:
+					with store.reader() as db:
+						db.execute(f"SELECT COUNT(*) FROM {store.DERIVED}").fetchone()
+				except Exception as e:
+					errors.append(e)
+
+			with patch.object(store, "database_path", return_value=path):
+				threads = [threading.Thread(target=read) for _ in range(8)]
+				for thread in threads:
+					thread.start()
+				for thread in threads:
+					thread.join()
+
+		self.assertEqual(errors, [])
+
+	def test_a_reader_waits_for_a_writer_in_the_same_process(self):
+		with store.writer() as held:
+			self._assert_opens_once_released(store.reader, held)
+
+	def test_a_writer_waits_for_a_reader_in_the_same_process(self):
+		with store.reader() as held:
+			self._assert_opens_once_released(store.writer, held)
+
+	def test_a_reader_waits_for_a_file_already_attached_in_the_same_process(self):
+		with tempfile.TemporaryDirectory() as folder:
+			path = os.path.join(folder, "analytics.duckdb")
+			with patch.object(store, "database_path", return_value=path), duckdb.connect() as held:
+				with store.writer():
+					pass
+				held.execute(f"ATTACH '{path}' AS held")
+				self._assert_opens_once_released(store.reader, held)
+
+	def _assert_opens_once_released(self, connection, held):
+		with patch.object(store.time, "sleep", side_effect=lambda _: held.close()) as wait:
+			with connection() as db:
+				db.execute(f"SELECT COUNT(*) FROM {store.DERIVED}").fetchone()
+		wait.assert_called_once()

@@ -8,6 +8,7 @@ from urllib.parse import quote, urlparse
 
 import frappe
 from frappe import _
+from frappe.rate_limiter import rate_limit
 from frappe.utils import pretty_date
 from frappe.utils.nestedset import NestedSet, get_descendants_of
 from frappe.utils.print_utils import get_print
@@ -17,7 +18,7 @@ from frappe.website.website_components.metatags import MetaTags
 from werkzeug.wrappers import Response
 
 from wiki.telemetry import capture, reader_config
-from wiki.utils import fingerprint_js_url, see_latest_rows_after_lock_wait
+from wiki.utils import NO_RATE_LIMIT, fingerprint_js_url, see_latest_rows_after_lock_wait, user_cards
 from wiki.wiki.markdown import render_markdown, render_markdown_with_toc
 
 WIKI_DOCUMENT_PRINT_FORMAT = "Standard Wiki Document"
@@ -712,6 +713,8 @@ class WikiDocument(NestedSet):
 				else [],
 				"favicon": wiki_space_doc.favicon,
 				"nested_tree": nested_tree,
+				"expanded_nodes": context["expanded_nodes"]
+				| get_expanded_groups(wiki_space_doc, nested_tree),
 				"folder_name": self.get_folder_name(),
 				"prev_doc": adjacent_docs["prev"],
 				"next_doc": adjacent_docs["next"],
@@ -808,9 +811,7 @@ class WikiDocument(NestedSet):
 
 	def before_print(self, print_settings=None):
 		"""Render markdown content so the print format can drop it in as HTML."""
-		self.rendered_content_for_pdf = resolve_wiki_links(
-			render_markdown(self.content or ""), self.get_space_name()
-		)
+		self.rendered_content_for_pdf = render_content_for_pdf(self.content, self.get_space_name())
 
 	@frappe.whitelist()
 	def update_meta(
@@ -1065,6 +1066,10 @@ def get_rendered_content(doc_name: str, content: str) -> tuple[str, list]:
 	return html, toc
 
 
+def render_content_for_pdf(content: str | None, wiki_space: str | None) -> str:
+	return resolve_wiki_links(render_markdown(content or ""), wiki_space)
+
+
 def resolve_wiki_links(html: str, wiki_space: str | None) -> str:
 	"""Point each internal link (`data-wiki-link`) at the target page's current route.
 
@@ -1126,6 +1131,22 @@ def redirect_to_landing_page(location: str):
 	"""302, not 301: the landing page moves whenever the sidebar is reordered."""
 	frappe.flags.redirect_location = location
 	raise frappe.Redirect(302)
+
+
+def get_expanded_groups(wiki_space, nested_tree: list) -> set[str]:
+	"""Every group in the tree when the space's `.wiki.yml` sets `expand_sidebar: true`, else none."""
+	config = json.loads(wiki_space.wiki_config or "{}")
+	if config.get("expand_sidebar") is not True:
+		return set()
+
+	groups = set()
+	pending = list(nested_tree)
+	while pending:
+		node = pending.pop()
+		if node.get("is_group"):
+			groups.add(node["name"])
+			pending.extend(node.get("children") or [])
+	return groups
 
 
 def get_landing_redirect_for_route(route: str) -> str | None:
@@ -1250,7 +1271,15 @@ def get_page_html(name: str) -> dict:
 	}
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: guest-whitelisted-method
+@frappe.whitelist(methods=["GET"])
+def get_last_editor(name: str) -> dict:
+	"""Name and image of whoever last changed the page."""
+	doc = frappe.get_cached_doc("Wiki Document", name)
+	doc.check_permission("read")
+	return user_cards({doc.modified_by})[doc.modified_by]
+
+
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"], **NO_RATE_LIMIT)  # nosemgrep: guest-whitelisted-method  # fmt: skip
 def get_page_data(route: str) -> dict:
 	"""Page data for client-side navigation between pages of an already rendered space."""
 	doc_name = frappe.db.get_value(
@@ -1263,7 +1292,8 @@ def get_page_data(route: str) -> dict:
 	return doc.get_navigation_data()
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET"])  # nosemgrep: guest-whitelisted-method
+@rate_limit(limit=100, seconds=10 * 60)
 def download_pdf(route: str):
 	doc_name = frappe.db.get_value(
 		"Wiki Document", {"route": route, "is_group": 0, "is_external_link": 0}, "name"

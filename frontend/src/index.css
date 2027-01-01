@@ -1,4 +1,3 @@
-@import "./assets/Inter/inter.css";
 @import "frappe-ui/style.css";
 /* The editor and list family stylesheets used to be imported here. Their
    subpath exports are gone — the `frappe-ui/editor` and `frappe-ui/list`
@@ -40,6 +39,18 @@ html[data-theme="light"] {
 	scale: -1 1;
 }
 
+/* Descenders, and Arabic or Devanagari fallback glyphs, reach past the 1.15 line box, so clip only the inline axis. */
+@supports (overflow: clip visible) {
+	.truncate {
+		overflow: clip visible;
+	}
+
+	/* A clip box is not a scroll container, so flex items lose their zero min-width; min-w-* still wins. */
+	:where(.truncate) {
+		min-width: 0;
+	}
+}
+
 /* Plaintext also makes `start` follow the text, so the mirrored side is set by hand. */
 :dir(rtl) :is(.truncate, .bidi-text, .bidi-crumbs :is(a, button) > span) {
 	unicode-bidi: plaintext;
@@ -47,6 +58,11 @@ html[data-theme="light"] {
 
 :dir(rtl) :is(.truncate, .bidi-text):not(.text-center) {
 	text-align: right;
+}
+
+/* Gecko ellipsizes the box's end (left) even for an LTR line; only Gecko reads two values. */
+:dir(rtl) .truncate {
+	text-overflow: ellipsis ellipsis;
 }
 
 /* frappe-ui still uses physical sides here: Tree indents with padding-left,
